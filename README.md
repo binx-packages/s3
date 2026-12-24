@@ -57,6 +57,7 @@ A client can be shared by every process: they share the connections kept open.
 | `max_size` | 64 MB | The most `get` holds in memory. |
 | `part_size` | 8 MB | Files and streams go in parts of this size (5 MB to 5 GB). |
 | `parallel` | 4 | Parts sent at the same time. |
+| `parallel_downloads` | 1 | `get_file` downloads objects bigger than `part_size` in parts, this many at a time. For a server with a fast network, where S3's limit is on each connection. Where the line itself is the limit it's slower: at home, 100 MB took 1.7 s with 1, and 2 to 5 s with 4. |
 | `sign_bodies` | `true` | Sign each body's SHA-256. `false` saves the work where TLS already protects the body. |
 | `ca_file` | `""` | The certificate authorities to trust (PEM); `""` for the system's. |
 | `max_list` | 1,000,000 | The most entries `list_all`, `uploads` and `parts` gather. |
@@ -233,7 +234,6 @@ The time limit is on silence, so a big transfer can take as long as it needs whi
 
 ## What it doesn't do
 
-- **Downloads in parallel ranges**, as the SDKs' transfer managers can. `get_file` uses one connection.
 - **Checksums other than SHA-256** (CRC32, CRC32C, CRC64NVME): they're neither sent nor checked. A download to a file or a function isn't checked against its SHA-256 either, only `get`'s is.
 - **S3 Express One Zone, access point ARNs, Transfer Acceleration, multi-region buckets (SigV4a), S3 Select, HTML form uploads (POST), requests without credentials.**
 - **Following a bucket to its region**: the failure names it.
@@ -241,20 +241,24 @@ The time limit is on silence, so a big transfer can take as long as it needs whi
 
 ## Speed
 
-`bench/run.sh`, against a stand-in server that answers from memory, so it measures the client. Apple M1, on a computer busy with other work; Go is the AWS SDK for Go v2 (Go 1.25). "Tuned" is `--unchecked`, and for the upload also `sign_bodies: false`.
+`bench/run.sh`, against a stand-in server that answers from memory, so it measures the client. Apple M1, the middle of three rounds taken in turns; Go is the AWS SDK for Go v2, Rust the AWS SDK for Rust (`aws-sdk-s3`), BinX with its default settings.
 
-| | Go | BinX (default) | BinX (tuned) |
+| | Go | Rust | BinX |
 |---|---|---|---|
-| Upload 1 KB, one at a time | 8,700/s | 13,100/s | 11,000/s |
-| Download 1 KB, one at a time | 8,600/s | 13,400/s | 13,700/s |
-| Download 1 KB, 16 at a time | 20,400/s | 57,400/s | 56,500/s |
-| List 1,000 objects | 162/s | 80/s | 81/s |
-| Download 256 MB to a file | 640 MB/s | 1,160 MB/s | 1,440 MB/s |
-| Upload a 256 MB file in parts | 1,490 MB/s | 770 MB/s | 2,930 MB/s |
-| Memory, small objects | 19 to 25 MB | 7 to 8 MB | 7 to 8 MB |
-| Memory, uploading 256 MB | 18 MB | 85 MB | 86 MB |
+| Upload 1 KB, one at a time | 10,000/s | 11,600/s | **16,500/s** |
+| Download 1 KB, one at a time | 10,200/s | 11,300/s | **16,100/s** |
+| Download 1 KB, 16 at a time | 23,900/s | 45,500/s | **61,100/s** |
+| List 1,000 objects | 179/s | 1,010/s | 1,050/s |
+| Download 256 MB to a file | 1,500 MB/s | 1,500 MB/s | 1,440 MB/s |
+| Upload a 256 MB file in parts | 1,470 MB/s | 2,580 MB/s | 2,720 MB/s |
+| Memory, small objects | 19 to 22 MB | 16 to 21 MB | 8 MB |
+| Memory, uploading 256 MB | 19 MB | 48 MB | 86 MB |
 
-Where BinX is slower: a list's time is in reading its XML (the [xml](https://github.com/binx-packages/xml) package's README says why), and a signed upload's in SHA-256, which BinX does without the processor's own instructions. The differences between the default and tuned rows for small objects are noise.
+Differences of a few percent are noise, and a big download waits mostly for the disk: from one run to the next it went from 1,000 to 1,900 MB/s, in all three.
+
+Against a real server, the server is most of the wait. With MinIO on the same computer, one run each: 1 KB downloads 2,410/s (Go), 2,440/s (Rust) and 2,860/s (BinX); lists of 1,000 objects 56/s, 74/s and 56/s; 256 MB uploads 260 to 300 MB/s in all three.
+
+A list in the form S3 sends is read in one pass over its bytes; one in any other form goes through the [xml](https://github.com/binx-packages/xml) package, which is slower and gives the same result. An upload in parts holds `parallel` parts of `part_size` bytes in memory: smaller ones use less.
 
 ## Tests
 
@@ -262,7 +266,7 @@ Where BinX is slower: a list's time is in reading its XML (the [xml](https://git
 ./test.sh          # MinIO; S3_SERVER=rustfs for RustFS, --all for both
 ```
 
-Needs Docker. Every operation runs against a real server; pretend ones are slow, silent, cut, wrong, hostile or throttling; downloads and uploads run over 200 simulated networks that break; and 100% of the lines run. Signing is checked against AWS's published examples in the aws package. It hasn't been run against AWS itself.
+Needs Docker. Every operation runs against a real server; pretend ones are slow, silent, cut, wrong, hostile or throttling; downloads and uploads run over 200 simulated networks that break; and 100% of the lines run. Signing is checked against AWS's published examples in the aws package. The main operations were also run against S3 itself (December 2026): objects, ranges, conditions, copies, lists, uploads in parts and signed links.
 
 MinIO stopped publishing images: the tests use Chainguard's build of its last source.
 
