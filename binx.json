@@ -2,8 +2,8 @@
   "name": "s3",
   "license": "Apache-2.0",
   "dependencies": {
-    "aws": "../aws-s3",
-    "xml": "../xml"
+    "aws": "github.com/binx-packages/aws@main",
+    "xml": "github.com/binx-packages/xml@main"
   },
   "permissions": {
     "aws": [

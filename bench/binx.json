@@ -2,7 +2,7 @@
   "name": "s3_bench",
   "dependencies": {
     "s3": "..",
-    "aws": "../../aws-s3"
+    "aws": "github.com/binx-packages/aws@main"
   },
   "permissions": {
     "s3": [
