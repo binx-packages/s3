@@ -410,6 +410,58 @@ fn test_a_file_is_removed_when_it_fails() -> ! {
   }
 }
 
+// 200 KB: more than what's written on the way.
+fn big_text() -> String {
+  var parts: List[String] = []
+  for i in 0..20_000 {
+    parts.push("{100_000 + i}ab\r\n")
+  }
+  parts.join("")
+}
+
+fn test_a_big_file_is_written_while_it_comes() -> ! {
+  let text = big_text()
+  let cut = "HTTP/1.1 200 OK\r\nContent-Length: {text.len()}\r\n\r\n{text.slice(0, 150_000)}"
+  pretend(23991, [Say(answer(200, [], text)), SayAndClose(cut)])
+  let path = "{env.get("TMPDIR") ?? "/tmp"}/binx-s3-big-{time.now().unix_ms()}"
+  let b = on(23991)
+  assert_eq(b.get_file("a", path, s3.GetOptions())?.size, text.len())
+  assert(fs.read(path)? == text)
+
+  match b.get_file("a", path, s3.GetOptions()) {
+    ok(_i) -> panic("it was cut")
+    err(e) -> assert_eq(why(e), "Unavailable: s3: GetObject factures/a: the connection closed in the middle of the answer")
+  }
+  assert(not fs.exists(path))
+}
+
+// The file is closed under it, as a full disk would refuse the bytes.
+fn test_a_big_file_that_cannot_be_written() -> ! {
+  let path = "{env.get("TMPDIR") ?? "/tmp"}/binx-s3-full-{time.now().unix_ms()}"
+  let f = fs.create(path)?
+  f.close()?
+  let blocks: Channel[Bytes] = channel()
+  let written: Channel[s3.Written] = channel()
+  written.send(s3.Fine)
+  spawn s3.write_down(f, blocks, written)
+  s3.hand_over("hello".to_bytes(), blocks, written)?
+  match s3.hand_over("again".to_bytes(), blocks, written) {
+    ok -> panic("it wasn't written")
+    err(e) -> assert(e.message.contains("closed"))
+  }
+  blocks.close()
+
+  // Closing it failed too, which only shows at the end.
+  let headers: Map[String, String] = {}
+  let r: s3.Fetched! = s3.Fetched(s3.info_of("a", headers), [])
+  let closed: ! = s3.all_written(written)
+  match s3.downloaded(path, r, closed) {
+    ok(_i) -> panic("it wasn't written")
+    err(e) -> assert(e.message.contains("closed"))
+  }
+  assert(not fs.exists(path))
+}
+
 fn test_a_sink_that_fails() {
   pretend(23929, [Say(answer(200, [], "hello"))])
   match on(23929).get_to("a", fn(_b: Bytes) -> ! { Failed("the disk is full") }, s3.GetOptions()) {

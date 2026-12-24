@@ -881,18 +881,24 @@ type Bucket {
       start.body.wire.close()
       return e
     }
-    let r: Fetched! = self.follow(start, key, o, fn(b: Bytes) => f.write_block(b), -1)
-    let closed: ! = f.close()
-    match r {
-      err(e) -> {
-        fs.remove(path) catch _ {}
-        return e
-      }
-      ok(got) -> {
-        closed?
-        got.info
-      }
+    if start.body.mode == SIZED and start.body.left <= SMALL_BODY {
+      let r: Fetched! = self.follow(start, key, o, fn(b: Bytes) => f.write_block(b), -1)
+      let closed: ! = f.close()
+      return downloaded(path, r, closed)
     }
+
+    // A big one is written by a process of its own, while the next blocks
+    // arrive. Linked: if one of the two dies, so does the other.
+    let blocks: Channel[Bytes] = channel()
+    let written: Channel[Written] = channel()
+    for _ in 0..WRITE_AHEAD {
+      written.send(Fine)
+    }
+    process.link(spawn write_down(f, blocks, written))
+    let r: Fetched! = self.follow(start, key, o, fn(b: Bytes) => hand_over(b, blocks, written), -1)
+    blocks.close()
+    let closed: ! = all_written(written)
+    downloaded(path, r, closed)
   }
 
   private fn fetch(self, key: String, o: GetOptions, sink: fn(Bytes) -> !, max: Int) -> Fetched! {
@@ -1802,6 +1808,63 @@ type Wire {
   }
 }
 
+// How many blocks may wait to be written before the download waits too.
+let WRITE_AHEAD = 32
+
+enum Written {
+  Fine
+  NotWritten(why: Error)
+}
+
+private fn outcome(r: !) -> Written {
+  r catch e {
+    return NotWritten(e)
+  }
+  Fine
+}
+
+// Writes blocks into a file until there are no more, says how each went,
+// then how closing the file went.
+private fn write_down(f: fs.File, blocks: Channel[Bytes], written: Channel[Written]) {
+  for b in blocks {
+    let r: ! = f.write_block(b)
+    written.send(outcome(r))
+  }
+  let closed: ! = f.close()
+  written.send(outcome(closed))
+  written.close()
+}
+
+// Gives a block to `write_down`, once there's room for one more.
+private fn hand_over(b: Bytes, blocks: Channel[Bytes], written: Channel[Written]) -> ! {
+  match written.receive() ?? Fine {
+    NotWritten(why) -> return why
+    Fine -> blocks.send(b)
+  }
+}
+
+private fn all_written(written: Channel[Written]) -> ! {
+  for w in written {
+    match w {
+      NotWritten(why) -> return why
+      Fine -> {}
+    }
+  }
+}
+
+// How a download into a file ended; what a failed one left is removed.
+private fn downloaded(path: String, r: Fetched!, closed: !) -> Info! {
+  let got = r catch e {
+    fs.remove(path) catch _ {}
+    return e
+  }
+  closed catch e {
+    fs.remove(path) catch _ {}
+    return e
+  }
+  got.info
+}
+
 private fn push(w: Wire, blocks: Channel[Bytes], moved: Channel[Bool]) {
   for b in blocks {
     let ok = w.write(b)
@@ -2325,6 +2388,10 @@ private fn says_error(data: Bytes) -> Bool {
 }
 
 private fn read_page(data: Bytes) -> Page! {
+  match plain_page(data) {
+    some(page) -> return page
+    none -> {}
+  }
   let root = read_xml(data) catch e {
     return Failed("the answer isn't XML: {e.message}")
   }
@@ -2355,6 +2422,350 @@ private fn read_page(data: Bytes) -> Page! {
     page.next = ""
   }
   page
+}
+
+/*
+  A page read in one pass over its bytes, about ten times as fast as from
+  a tree. Only for the form servers send: <ListBucketResult>, elements
+  without attributes in it, plain ASCII text. For anything else (and any
+  mistake) it's `none`, and `read_page` reads the answer as XML.
+*/
+private fn plain_page(data: Bytes) -> Page? {
+  let start = root_end(data)
+  if start < 0 {
+    return none
+  }
+  let found = plain_elements(data, start)
+  var page = Page([], [], "")
+  var one = Entry("", -1, "", 0, "")
+  var class = ""
+  var folder = ""
+  var folder_read = false
+  var coding = ""
+  var truncated = ""
+  var inside = 0
+  var i = 0
+  if found.len() == 0 {
+    return none
+  }
+  while i < found.len() {
+    let name = found[i]
+    let from = found[i + 1]
+    let to = found[i + 2]
+    i += 3
+    if name == -2 {
+      if not closes_root(data, from) {
+        return none
+      }
+    } else if name < 0 {
+      // The end of what was open.
+      if inside == 1 {
+        if one.size < 0 {
+          return none
+        }
+        page.objects.push(one)
+      } else if inside == 2 {
+        page.folders.push(folder)
+      }
+      inside = 0
+    } else if to < 0 {
+      if same(data, name, from - 1, "Contents") {
+        inside = 1
+        one = Entry("", -1, "", 0, "")
+      } else if same(data, name, from - 1, "CommonPrefixes") {
+        inside = 2
+        folder = ""
+        folder_read = false
+      } else {
+        inside = 3
+      }
+    } else if inside != 1 and same(data, name, from - 1, "ETag") {
+      // (Its & are only looked at in an object's.)
+      return none
+    } else if inside == 1 {
+      let first = data.byte(name)
+      if first == 75 and same(data, name, from - 1, "Key") {
+        one.key = decoded(ascii(data, from, to), coding == "url")
+      } else if first == 76 and same(data, name, from - 1, "LastModified") {
+        let ms = plain_time(data, from, to)
+        one.modified_ms = if ms < 0 { iso_ms(ascii(data, from, to)) } else { ms }
+      } else if first == 69 and same(data, name, from - 1, "ETag") {
+        match plain_etag(data, from, to) {
+          some(v) -> one.etag = v
+          none -> return none
+        }
+      } else if first == 83 and same(data, name, from - 1, "Size") {
+        match ascii(data, from, to).to_int() {
+          some(v) -> one.size = v
+          none -> return none
+        }
+      } else if first == 83 and same(data, name, from - 1, "StorageClass") {
+        if not same(data, from, to, class) {
+          class = ascii(data, from, to)
+        }
+        one.storage_class = class
+      }
+    } else if inside == 2 {
+      if same(data, name, from - 1, "Prefix") {
+        // (One given twice is for the XML reader, here and below.)
+        if folder_read {
+          return none
+        }
+        folder_read = true
+        folder = decoded(ascii(data, from, to), coding == "url")
+      }
+    } else if inside == 0 {
+      if same(data, name, from - 1, "EncodingType") {
+        // (It says how to read what's before it too.)
+        if coding != "" or from == to or page.objects.len() > 0 or page.folders.len() > 0 {
+          return none
+        }
+        coding = ascii(data, from, to)
+      } else if same(data, name, from - 1, "IsTruncated") {
+        if truncated != "" or from == to {
+          return none
+        }
+        truncated = ascii(data, from, to)
+      } else if same(data, name, from - 1, "NextContinuationToken") {
+        page.next = ascii(data, from, to)
+      } else if same(data, name, from - 1, "Contents") or same(data, name, from - 1, "CommonPrefixes") {
+        return none
+      }
+    }
+  }
+  let more = truncated == "true"
+  if more and page.next == "" {
+    return none
+  }
+  if not more {
+    page.next = ""
+  }
+  page
+}
+
+/*
+  What's in <ListBucketResult>, three numbers for each: where a name
+  starts, where its text starts (one past the ">"), where its text ends.
+  An element that holds others has -1 for the last, and its end is three
+  times -1; after all of them, -2 and where the name is in the answer's
+  own end tag. Empty if the answer isn't in the plain form (see
+  `plain_page`): & passes only in an ETag's quotes, which `plain_etag`
+  checks, and so only there.
+*/
+private fn plain_elements(data: Bytes, start: Int) -> List[Int] {
+  var out: List[Int] = []
+  let n = data.len()
+  var i = start
+  var outer = -1
+  var outer_len = 0
+  while i + 1 < n {
+    if data.byte(i) != 60 {
+      return []
+    }
+    if data.byte(i + 1) == 47 {
+      // The end of the element that's open, or of the whole answer.
+      if outer < 0 {
+        out.push(-2)
+        out.push(i + 2)
+        out.push(-1)
+        return out
+      }
+      var k = 0
+      while k < outer_len and i + 2 + k < n and data.byte(i + 2 + k) == data.byte(outer + k) {
+        k += 1
+      }
+      if k < outer_len or i + 2 + k >= n or data.byte(i + 2 + k) != 62 {
+        return []
+      }
+      out.push(-1)
+      out.push(-1)
+      out.push(-1)
+      outer = -1
+      i += 3 + k
+      continue
+    }
+
+    let name = i + 1
+    var j = name
+    while j < n and (data.byte(j) | 32) >= 97 and (data.byte(j) | 32) <= 122 {
+      j += 1
+    }
+    if j == name or j + 1 >= n or data.byte(j) != 62 {
+      return []
+    }
+    let from = j + 1
+    var to = from
+    var refs = false
+    while to < n and data.byte(to) != 60 {
+      let c = data.byte(to)
+      if c < 32 or c > 126 or c == 93 {
+        return []
+      }
+      if c == 38 {
+        refs = true
+      }
+      to += 1
+    }
+    if to + 1 >= n {
+      return []
+    }
+    if data.byte(to + 1) != 47 {
+      // Others in it: one level, and no text beside them.
+      if outer >= 0 or to > from {
+        return []
+      }
+      out.push(name)
+      out.push(from)
+      out.push(-1)
+      outer = name
+      outer_len = j - name
+      i = from
+      continue
+    }
+    var k = 0
+    while k < j - name and to + 2 + k < n and data.byte(to + 2 + k) == data.byte(name + k) {
+      k += 1
+    }
+    if k < j - name or to + 2 + k >= n or data.byte(to + 2 + k) != 62 {
+      return []
+    }
+    if refs and not (k == 4 and data.byte(name) == 69 and data.byte(name + 1) == 84) {
+      return []
+    }
+    out.push(name)
+    out.push(from)
+    out.push(to)
+    i = to + 3 + k
+  }
+  []
+}
+
+// Where <ListBucketResult ...> ends, one past its ">"; -1 if the answer
+// starts another way.
+private fn root_end(data: Bytes) -> Int {
+  var i = 0
+  if data.len() > 5 and same(data, 0, 5, "<?xml") {
+    i = 5
+    while i < data.len() and data.byte(i) != 62 {
+      // Only the usual declaration: letters, digits, quotes and = . -
+      let c = data.byte(i)
+      if c < 32 or c > 126 or c == 60 or c == 38 {
+        return -1
+      }
+      i += 1
+    }
+    if not same(data, 5, i + 1, " version=\"1.0\" encoding=\"UTF-8\"?>") {
+      return -1
+    }
+    i += 1
+    if i < data.len() and data.byte(i) == 10 {
+      i += 1
+    }
+  }
+  if not same(data, i, i + 17, "<ListBucketResult") {
+    return -1
+  }
+  i += 17
+  if same(data, i, i + 1, ">") {
+    return i + 1
+  }
+  let declared = " xmlns=\"{NAMESPACE}\">"
+  if same(data, i, i + declared.len(), declared) { i + declared.len() } else { -1 }
+}
+
+private fn closes_root(data: Bytes, at: Int) -> Bool {
+  var n = data.len()
+  while n > at and (data.byte(n - 1) == 10 or data.byte(n - 1) == 32 or data.byte(n - 1) == 13) {
+    n -= 1
+  }
+  same(data, at, n, "ListBucketResult>")
+}
+
+// Whether data[from, to) is `text`; not when it's past the end.
+private fn same(data: Bytes, from: Int, to: Int, text: String) -> Bool {
+  if to - from != text.len() or to > data.len() {
+    return false
+  }
+  for i in 0..text.len() {
+    if data.byte(from + i) != text.byte(i) {
+      return false
+    }
+  }
+  true
+}
+
+private fn ascii(data: Bytes, from: Int, to: Int) -> String {
+  raw_text(data.slice(from, to))
+}
+
+// An ETag without its quotes, written ", &quot; or &#34;.
+private fn plain_etag(data: Bytes, from: Int, to: Int) -> String? {
+  let quote = if same(data, from, from + 6, "&quot;") {
+    "&quot;"
+  } else if same(data, from, from + 5, "&#34;") {
+    "&#34;"
+  } else {
+    "\""
+  }
+  let n = quote.len()
+  var a = from
+  var z = to
+  if to - from >= 2 * n and same(data, from, from + n, quote) and same(data, to - n, to, quote) {
+    a += n
+    z -= n
+  }
+  for i in a..z {
+    if data.byte(i) == 38 or data.byte(i) == 34 {
+      return none
+    }
+  }
+  ascii(data, a, z)
+}
+
+// "2026-12-23T15:04:05.000Z", as S3 writes a time, in milliseconds since
+// 1970; -1 for any other form, or a date there isn't.
+private fn plain_time(data: Bytes, from: Int, to: Int) -> Int {
+  let n = to - from
+  if n != 24 and n != 20 or data.byte(to - 1) != 90 {
+    return -1
+  }
+  if data.byte(from + 4) != 45 or data.byte(from + 7) != 45 or data.byte(from + 10) != 84 or data.byte(from + 13) != 58 or data.byte(from + 16) != 58 {
+    return -1
+  }
+  if n == 24 and data.byte(from + 19) != 46 {
+    return -1
+  }
+  let year = digits(data, from, 4)
+  let month = digits(data, from + 5, 2)
+  let day = digits(data, from + 8, 2)
+  let hour = digits(data, from + 11, 2)
+  let minute = digits(data, from + 14, 2)
+  let second = digits(data, from + 17, 2)
+  let ms = if n == 24 { digits(data, from + 20, 3) } else { 0 }
+
+  // (The 29th and later are left to `iso_ms`, which knows each month.)
+  if year < 1970 or month < 1 or month > 12 or day < 1 or day > 28 or hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59 or ms < 0 {
+    return -1
+  }
+
+  // Days since 1970, with years that start in March.
+  let y = if month <= 2 { year - 1 } else { year }
+  let m = (month + 9) % 12
+  let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719_468
+  (((days * 24 + hour) * 60 + minute) * 60 + second) * 1000 + ms
+}
+
+// `count` digits as a number, or -1.
+private fn digits(data: Bytes, at: Int, count: Int) -> Int {
+  var n = 0
+  for i in at..at + count {
+    let c = data.byte(i)
+    if c < 48 or c > 57 {
+      return -1
+    }
+    n = n * 10 + c - 48
+  }
+  n
 }
 
 // One object of a list; its size is -1 when it has none.

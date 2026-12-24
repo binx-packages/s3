@@ -192,3 +192,98 @@ fn test_odd_input() {
   assert_eq(s3.quoted("*"), "*")
   assert_eq(s3.quoted("W/\"a\""), "W/\"a\"")
 }
+
+// ================================================================ lists, the quick way
+
+let LIST = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+
+fn quick(text: String) -> Bool {
+  match s3.plain_page(text.to_bytes()) {
+    some(_p) -> true
+    none -> false
+  }
+}
+
+fn test_a_usual_list_is_read_the_quick_way() -> ! {
+  let object = "<Contents><Key>factures%2F%C3%A9t%C3%A9+1.pdf</Key><LastModified>2026-12-23T15:04:05.250Z</LastModified><ETag>&quot;e1&quot;</ETag><Size>1437</Size><StorageClass>STANDARD</StorageClass></Contents>"
+  let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{LIST}<Name>b</Name><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken>{object}<Owner><ID>7</ID></Owner><CommonPrefixes><Prefix>2026%2F</Prefix></CommonPrefixes></ListBucketResult>\r\n "
+  let p = s3.plain_page(text.to_bytes()) ?? panic("not read the quick way")
+  assert_eq(p.next, "t1")
+  assert_eq(p.folders.join("|"), "2026/")
+  assert_eq(p.objects.len(), 1)
+  let o = p.objects[0]
+  assert_eq(o.key, "factures/été 1.pdf")
+  assert_eq(o.size, 1437)
+  assert_eq(o.etag, "e1")
+  assert_eq(o.modified_ms, 1_798_038_245_250)
+  assert_eq(o.storage_class, "STANDARD")
+  assert(quick("<ListBucketResult></ListBucketResult>"))
+}
+
+// Anything else is for the XML reader.
+fn test_unusual_lists_are_left_to_the_xml_reader() {
+  let inner = [
+    // Fields twice, empty, too late, or in the wrong place.
+    "<IsTruncated>true</IsTruncated>",
+    "<IsTruncated>true</IsTruncated><IsTruncated>false</IsTruncated>",
+    "<IsTruncated></IsTruncated>",
+    "<EncodingType></EncodingType>",
+    "<EncodingType>url</EncodingType><EncodingType>url</EncodingType>",
+    "<Contents><Size>1</Size></Contents><EncodingType>url</EncodingType>",
+    "<CommonPrefixes><Prefix>a</Prefix><Prefix>b</Prefix></CommonPrefixes>",
+    "<CommonPrefixes><ETag>a</ETag></CommonPrefixes>",
+    "<ETag>a</ETag>",
+    "<Contents></Contents>",
+    "<CommonPrefixes></CommonPrefixes>",
+    "<Contents><Key>a</Key></Contents>",
+    "<Contents><Size>big</Size></Contents>",
+    "<Contents><Size>1</Size><ETag>a&amp;b</ETag></Contents>",
+    "<Contents><Size>1</Size><ETag>a\"b</ETag></Contents>",
+
+    // XML that isn't plain.
+    "text",
+    "<Name>é</Name>",
+    "<Name>a]]</Name>",
+    "<Name>a&amp;b</Name>",
+    "<Name>a",
+    "<Name>a</Nome>",
+    "<Name>a</Name",
+    "<Name/>",
+    "<Name a=\"1\">b</Name>",
+    "<!-- a -->",
+    "<A><B><C>1</C></B></A>",
+    "<A>text<B>1</B></A>",
+    "<A><B>1</B></C>",
+    "<A><B>1</B></A",
+  ]
+  for x in inner {
+    if quick("{LIST}{x}</ListBucketResult>") {
+      panic("read the quick way: {x}")
+    }
+  }
+  for x in [
+    "",
+    "<html></html>",
+    "<ListBucketResult",
+    "<ListBucketResult xmlns=\"other\"></ListBucketResult>",
+    "<?xml version=\"1.1\"?><ListBucketResult></ListBucketResult>",
+    "<?xml é?><ListBucketResult></ListBucketResult>",
+    LIST,
+    "{LIST}<Name>a",
+    "{LIST}</ListBucketResults>",
+    "{LIST}</ListBucketResult><a/>",
+  ] {
+    if quick(x) {
+      panic("read the quick way: {x}")
+    }
+  }
+}
+
+fn test_times_as_s3_writes_them() {
+  for t in ["2026-12-23T15:04:05.000Z", "2026-12-23T15:04:05Z", "1970-01-01T00:00:00Z", "2024-02-28T23:59:59.999Z", "2000-03-01T00:00:00Z"] {
+    assert_eq(s3.plain_time(t.to_bytes(), 0, t.len()), s3.iso_ms(t))
+  }
+  for t in ["2026-12-23", "2026-12-23T15:04:05+02:00", "2026-12-23T15:04:05,000Z", "2026/12/23T15:04:05Z", "2026-12-29T15:04:05Z", "2026-13-01T15:04:05Z", "2026-1a-01T15:04:05Z", "1969-12-31T00:00:00Z"] {
+    assert_eq(s3.plain_time(t.to_bytes(), 0, t.len()), -1)
+  }
+}
