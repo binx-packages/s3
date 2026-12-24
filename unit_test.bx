@@ -75,6 +75,7 @@ fn refused(s: s3.Settings) -> String {
 fn test_bad_settings() {
   assert(refused(s3.Settings(part_size: 1000)).contains("5 MB to 5 GB"))
   assert(refused(s3.Settings(parallel: 0)).contains("at least 1"))
+  assert(refused(s3.Settings(parallel_downloads: 0)).contains("parallel_downloads is at least 1"))
   assert(refused(s3.Settings(endpoint: "minio:9000")).contains("the endpoint"))
   assert(refused(s3.Settings(endpoint: "http://minio:9000/?a=1")).contains("can't have a query"))
 }

@@ -9,6 +9,7 @@ import env
 import fs
 import http
 import net
+import process
 import s3
 import time
 
@@ -443,9 +444,9 @@ fn test_a_big_file_that_cannot_be_written() -> ! {
   let blocks: Channel[Bytes] = channel()
   let written: Channel[s3.Written] = channel()
   written.send(s3.Fine)
-  spawn s3.write_down(f, blocks, written)
-  s3.hand_over("hello".to_bytes(), blocks, written)?
-  match s3.hand_over("again".to_bytes(), blocks, written) {
+  let p = spawn s3.write_down(f, blocks, written, process.current())
+  s3.hand_over("hello".to_bytes(), blocks, written, p)?
+  match s3.hand_over("again".to_bytes(), blocks, written, p) {
     ok -> panic("it wasn't written")
     err(e) -> assert(e.message.contains("closed"))
   }
@@ -454,12 +455,91 @@ fn test_a_big_file_that_cannot_be_written() -> ! {
   // Closing it failed too, which only shows at the end.
   let headers: Map[String, String] = {}
   let r: s3.Fetched! = s3.Fetched(s3.info_of("a", headers), [])
-  let closed: ! = s3.all_written(written)
+  let closed: ! = s3.all_written(written, p)
   match s3.downloaded(path, r, closed) {
     ok(_i) -> panic("it wasn't written")
     err(e) -> assert(e.message.contains("closed"))
   }
   assert(not fs.exists(path))
+}
+
+// ================================================================ parts of a download at the same time
+
+// An object, whole or the range asked for; from `wrong` on, always whole.
+fn pieces(r: http.Request, text: String, wrong: Int) -> http.Response {
+  let range = r.header("range") ?? ""
+  let whole = http.text(text).with_header("ETag", "\"e\"")
+  if range == "" {
+    return whole
+  }
+  let dash = range.find("-") ?? 6
+  let from = range.slice(6, dash).to_int() ?? 0
+  let to = range.slice(dash + 1, range.len()).to_int() ?? 0
+  if from >= wrong {
+    return whole
+  }
+  http.text(text.slice(from, to + 1)).status(206).with_header("ETag", "\"e\"").with_header("Content-Range", "bytes {from}-{to}/{text.len()}")
+}
+
+fn in_pieces(port: Int, text: String, wrong: Int, own: s3.Settings) -> s3.Bucket {
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn http.serve_on(l, 0, fn(r) => pieces(r, text, wrong), http.Immediate, http.start_plain)
+  var b = at(port, own)
+  // (Smaller than S3 lets uploads have.)
+  b.client.settings.part_size = 30_000
+  b
+}
+
+fn test_parts_at_the_same_time() -> ! {
+  let text = big_text()
+  let path = "{env.get("TMPDIR") ?? "/tmp"}/binx-s3-parts-{time.now().unix_ms()}"
+  for parallel in 2..9 {
+    let b = in_pieces(23970 + parallel, text, text.len(), s3.Settings(parallel_downloads: parallel, total_ms: if parallel % 2 == 0 { 0 } else { 20_000 }))
+    assert_eq(b.get_file("a", path, s3.GetOptions())?.size, text.len())
+    assert(fs.read(path)? == text)
+
+    // Of a range, too.
+    b.get_file("a", path, s3.GetOptions(range: s3.bytes_from(1000, 150_001)))?
+    assert(fs.read(path)? == text.slice(1000, 151_001))
+  }
+  fs.remove(path)?
+}
+
+fn test_a_part_that_fails_ends_the_download() {
+  let path = "{env.get("TMPDIR") ?? "/tmp"}/binx-s3-part-{time.now().unix_ms()}"
+  let b = in_pieces(23980, big_text(), 90_000, s3.Settings(parallel_downloads: 4))
+  match b.get_file("a", path, s3.GetOptions()) {
+    ok(_i) -> panic("a part was wrong")
+    err(e) -> assert_eq(why(e), "Failed: s3: GetObject factures/a: the server answered another range than the one asked for")
+  }
+  assert(not fs.exists(path))
+}
+
+fn nothing_to_do() {
+}
+
+// Those waited for were stopped: a failure, not a wait without end.
+fn test_helpers_that_are_gone() -> ! {
+  let gone = spawn nothing_to_do()
+  process.wait(gone)
+  let got: Channel[s3.Fetched!] = channel()
+  match s3.give_part(s3.Coming(gone, got), fn(_b: Bytes) -> ! {}) {
+    ok -> panic("nothing came")
+    err(e) -> assert_eq(why(e), "Unavailable: s3: the process downloading a part was stopped")
+  }
+  let blocks: Channel[Bytes] = channel()
+  let written: Channel[s3.Written] = channel()
+  match s3.hand_over("a".to_bytes(), blocks, written, gone) {
+    ok -> panic("nobody writes")
+    err(e) -> assert_eq(why(e), "Unavailable: s3: the process writing the file was stopped")
+  }
+
+  // The writer closes the file when the one that downloads is gone.
+  let path = "{env.get("TMPDIR") ?? "/tmp"}/binx-s3-alone-{time.now().unix_ms()}"
+  blocks.send("hello".to_bytes())
+  s3.write_down(fs.create(path)?, blocks, written, gone)
+  assert_eq(fs.read(path)?, "hello")
+  fs.remove(path)?
 }
 
 fn test_a_sink_that_fails() {

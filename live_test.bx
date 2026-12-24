@@ -428,6 +428,12 @@ fn test_files() -> ! {
     assert_eq(i.content_type, "text/plain")
     assert_eq(fs.size(to)?, size)
     assert(fs.read_bytes(to)? == data)
+
+    // The same, several parts at a time.
+    own.parallel_downloads = 3
+    let many = s3.client_with(session(), own)?.bucket(b.name)
+    assert_eq(many.get_file("file", to, s3.GetOptions())?.size, size)
+    assert(fs.read_bytes(to)? == data)
   }
   fs.remove(from)?
   fs.remove(to)?

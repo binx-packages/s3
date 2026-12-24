@@ -83,6 +83,12 @@ type Settings {
   part_size: Int = 8_388_608
   parallel: Int = 4
 
+  // `get_file` downloads objects bigger than `part_size` in parts of that
+  // size, this many at a time. For servers with a fast network, where S3's
+  // limit is on each connection; where the network itself is the limit, 1
+  // is faster.
+  parallel_downloads: Int = 1
+
   // Sign each body's SHA-256. false saves that work where TLS already
   // protects the body.
   sign_bodies: Bool = true
@@ -481,6 +487,9 @@ fn client_with(session: aws.Session, settings: Settings) -> Client! {
   }
   if settings.parallel < 1 {
     return Invalid("s3: parallel is at least 1, not {settings.parallel}")
+  }
+  if settings.parallel_downloads < 1 {
+    return Invalid("s3: parallel_downloads is at least 1, not {settings.parallel_downloads}")
   }
   Client(session, settings, find_server(session, settings.endpoint)?)
 }
@@ -888,16 +897,17 @@ type Bucket {
     }
 
     // A big one is written by a process of its own, while the next blocks
-    // arrive. Linked: if one of the two dies, so does the other.
+    // arrive.
     let blocks: Channel[Bytes] = channel()
     let written: Channel[Written] = channel()
     for _ in 0..WRITE_AHEAD {
       written.send(Fine)
     }
-    process.link(spawn write_down(f, blocks, written))
-    let r: Fetched! = self.follow(start, key, o, fn(b: Bytes) => hand_over(b, blocks, written), -1)
+    let writer = spawn write_down(f, blocks, written, process.current())
+    let sink = fn(b: Bytes) => hand_over(b, blocks, written, writer)
+    let r: Fetched! = self.follow_big(start, key, o, sink)
     blocks.close()
-    let closed: ! = all_written(written)
+    let closed: ! = all_written(written, writer)
     downloaded(path, r, closed)
   }
 
@@ -914,6 +924,90 @@ type Bucket {
     var a = self.on("GetObject", "GET", key, o.to_query(), h, nothing(), true)?
     a.whole = -1
     self.client.call(a)
+  }
+
+  private fn follow_big(self, start: Answer, key: String, o: GetOptions, sink: fn(Bytes) -> !) -> Fetched! {
+    let set = self.client.settings
+    let known = start.body.mode == SIZED and unquoted(start.headers["etag"] ?? "") != ""
+    if set.parallel_downloads > 1 and known and start.body.left > set.part_size {
+      return self.in_parts(start, key, o, sink)
+    }
+    self.follow(start, key, o, sink, -1)
+  }
+
+  // Asks for `count` bytes of an object from `from` on, if it's still the
+  // one with this ETag.
+  private fn open_rest(self, key: String, o: GetOptions, etag: String, from: Int, count: Int) -> Answer! {
+    var rest = o
+    rest.range = bytes_from(from, count)
+    rest.if_match = etag
+    rest.if_none_match = ""
+    rest.if_modified_since = ""
+    let a = self.open(key, rest)?
+    if a.code != 206 or range_start(a.headers) != from or a.body.left != count {
+      a.body.wire.close()
+      return Failed("s3: GetObject {self.name}/{key}: the server answered another range than the one asked for")
+    }
+    a
+  }
+
+  /*
+    Downloads a big object in parts, `parallel_downloads` at a time. The first is the
+    start of the answer that's already coming (what follows it isn't read);
+    the others are asked for, each held in memory until its turn.
+  */
+  private fn in_parts(self, start: Answer, key: String, o: GetOptions, sink: fn(Bytes) -> !) -> Fetched! {
+    let size = self.client.settings.part_size
+    let all = start.body.left
+    let base = range_start(start.headers)
+    let info = info_of(key, start.headers)
+    let total = self.client.settings.total_ms
+    let deadline = if total > 0 { time.now_ms() + total } else { 0 }
+
+    var coming: List[Coming] = []
+    var asked = size
+    var given = 0
+    var first = start
+    first.body.left = size
+    first.reusable = false
+    while true {
+      while asked < all and coming.len() - given < self.client.settings.parallel_downloads - 1 {
+        let got: Channel[Fetched!] = channel()
+        let count = smallest(size, all - asked)
+        var b = self
+        if deadline > 0 {
+          b.client.settings.total_ms = biggest(1, deadline - time.now_ms())
+        }
+        let p = spawn get_part(b, key, o, info.etag, base + asked, count, got)
+        coming.push(Coming(p, got))
+        asked += count
+      }
+
+      // The next in order: the first from its connection, the others whole.
+      let r: ! = self.give_next(first, coming, given, key, o, sink)
+      r catch e {
+        for c in coming {
+          c.process.stop()
+        }
+        return e
+      }
+      if given == coming.len() {
+        return Fetched(info, [])
+      }
+      given += 1
+    }
+  }
+
+  private fn give_next(self, first: Answer, coming: List[Coming], given: Int, key: String, o: GetOptions, sink: fn(Bytes) -> !) -> ! {
+    if given > 0 {
+      return give_part(coming[given - 1], sink)
+    }
+    self.follow(first, key, o, sink, -1)?
+  }
+
+  // (Not private: a process of its own calls it, see `get_part`.)
+  fn one_part(self, key: String, o: GetOptions, etag: String, from: Int, count: Int) -> Fetched! {
+    self.follow(self.open_rest(key, o, etag, from, count)?, key, o, fn(_b: Bytes) -> ! {}, count)
   }
 
   // Reads a body to its end: into `parts` when `max` isn't -1, else to
@@ -961,16 +1055,7 @@ type Bucket {
 
           // The rest, of the same object only.
           let from = range_start(start.headers) + got
-          var rest = o
-          rest.range = "bytes={from}-{range_start(start.headers) + expected - 1}"
-          rest.if_match = info.etag
-          rest.if_none_match = ""
-          rest.if_modified_since = ""
-          answer = self.open(key, rest)?
-          if answer.code != 206 or range_start(answer.headers) != from or answer.body.left != expected - got {
-            answer.body.wire.close()
-            return Failed("{what}: the server answered another range than the one asked for")
-          }
+          answer = self.open_rest(key, o, info.etag, from, expected - got)?
           body = answer.body
           body.deadline = deadline
           continue
@@ -1808,8 +1893,42 @@ type Wire {
   }
 }
 
+// A part of a download on its way.
+type Coming {
+  process: Process
+  got: Channel[Fetched!]
+}
+
+private fn get_part(b: Bucket, key: String, o: GetOptions, etag: String, from: Int, count: Int, got: Channel[Fetched!]) {
+  got.send(b.one_part(key, o, etag, from, count))
+}
+
+private fn give_part(c: Coming, sink: fn(Bytes) -> !) -> ! {
+  // Seen ended: it may still have sent something, so one more look.
+  var gone = false
+  while true {
+    match c.got.receive_within(CHECK_MS) {
+      Message(part) -> {
+        for b in part?.parts {
+          sink(b)?
+        }
+        return
+      }
+      _ -> {
+        if gone {
+          return Unavailable("s3: the process downloading a part was stopped")
+        }
+        gone = process.ended(c.process)
+      }
+    }
+  }
+}
+
 // How many blocks may wait to be written before the download waits too.
 let WRITE_AHEAD = 32
+
+// How often a process that waits for another looks if it's still there.
+let CHECK_MS = 250
 
 enum Written {
   Fine
@@ -1825,10 +1944,19 @@ private fn outcome(r: !) -> Written {
 
 // Writes blocks into a file until there are no more, says how each went,
 // then how closing the file went.
-private fn write_down(f: fs.File, blocks: Channel[Bytes], written: Channel[Written]) {
-  for b in blocks {
-    let r: ! = f.write_block(b)
-    written.send(outcome(r))
+private fn write_down(f: fs.File, blocks: Channel[Bytes], written: Channel[Written], owner: Process) {
+  while true {
+    match blocks.receive_within(CHECK_MS) {
+      Message(b) -> {
+        let r: ! = f.write_block(b)
+        written.send(outcome(r))
+      }
+      Closed -> break
+      // (Nobody's left to say there are no more.)
+      TimedOut -> if process.ended(owner) {
+        break
+      }
+    }
   }
   let closed: ! = f.close()
   written.send(outcome(closed))
@@ -1836,18 +1964,39 @@ private fn write_down(f: fs.File, blocks: Channel[Bytes], written: Channel[Writt
 }
 
 // Gives a block to `write_down`, once there's room for one more.
-private fn hand_over(b: Bytes, blocks: Channel[Bytes], written: Channel[Written]) -> ! {
-  match written.receive() ?? Fine {
+private fn hand_over(b: Bytes, blocks: Channel[Bytes], written: Channel[Written], writer: Process) -> ! {
+  match next_written(written, writer) ?? Fine {
     NotWritten(why) -> return why
     Fine -> blocks.send(b)
   }
 }
 
-private fn all_written(written: Channel[Written]) -> ! {
-  for w in written {
-    match w {
-      NotWritten(why) -> return why
-      Fine -> {}
+private fn all_written(written: Channel[Written], writer: Process) -> ! {
+  while true {
+    match next_written(written, writer) {
+      some(w) -> match w {
+        NotWritten(why) -> return why
+        Fine -> {}
+      }
+      none -> return
+    }
+  }
+}
+
+// How the next block went; none after the last.
+private fn next_written(written: Channel[Written], writer: Process) -> Written? {
+  // Seen ended: it may still have said something, so one more look.
+  var gone = false
+  while true {
+    match written.receive_within(CHECK_MS) {
+      Message(w) -> return w
+      Closed -> return none
+      TimedOut -> {
+        if gone {
+          return NotWritten(unavailable("s3: the process writing the file was stopped"))
+        }
+        gone = process.ended(writer)
+      }
     }
   }
 }
