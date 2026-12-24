@@ -1,0 +1,4 @@
+testdata/tls/
+bench/data/
+bench/go/s3bench
+.tmp-*

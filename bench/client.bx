@@ -1,0 +1,82 @@
+/*
+  Speed, against bench/go/server (a stand-in that answers from memory).
+  bench/go/client does the same work with the AWS SDK for Go v2;
+  bench/run.sh runs both.
+
+    client put | get | get16 | list | download FILE | upload FILE
+*/
+
+import aws
+import os
+import s3
+import time
+
+fn bucket() -> s3.Bucket! {
+  let s = aws.session_with("ca-central-1", aws.credentials("AKIA", "none", ""))
+  s3.client_with(s, s3.Settings(endpoint: "http://127.0.0.1:23990"))?.bucket("b")
+}
+
+fn gets(b: s3.Bucket, count: Int, done: Channel[Int]) {
+  var bytes = 0
+  for _ in 0..count {
+    let o = b.get("size-1024") catch e { panic(e.message) }
+    bytes += o.body.len()
+  }
+  done.send(bytes)
+}
+
+fn rate(what: String, count: Int, start: Int) {
+  let ms = time.now_ms() - start
+  print("{count * 1000 / ms} {what} a second")
+}
+
+fn main() -> ! {
+  let args = os.args()
+  let b = bucket()?
+  let done: Channel[Int] = channel()
+  let t = time.now_ms()
+  match args[0] {
+    "put" -> {
+      var small = "xxxxxxxx".to_bytes()
+      while small.len() < 1024 {
+        small = small + small
+      }
+      for _ in 0..20_000 {
+        b.put("size-1024", small)?
+      }
+      rate("puts", 20_000, t)
+    }
+    "get" -> {
+      gets(b, 20_000, done)
+      rate("gets", 20_000, t)
+    }
+    "get16" -> {
+      for _ in 0..16 {
+        spawn gets(b, 5_000, done)
+      }
+      for _ in 0..16 {
+        done.receive()
+      }
+      rate("gets", 80_000, t)
+    }
+    "list" -> {
+      for _ in 0..300 {
+        assert_eq(b.list(s3.ListOptions())?.objects.len(), 1000)
+      }
+      rate("lists of 1,000", 300, t)
+    }
+    "download" -> {
+      for _ in 0..5 {
+        b.get_file("size-268435456", args[1], s3.GetOptions())?
+      }
+      rate("MB", 5 * 256, t)
+    }
+    "upload" -> {
+      for _ in 0..5 {
+        b.put_file("big", args[1], s3.PutOptions())?
+      }
+      rate("MB", 5 * 256, t)
+    }
+    _ -> print("client put | get | get16 | list | download FILE | upload FILE")
+  }
+}

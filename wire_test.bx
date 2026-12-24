@@ -1,0 +1,894 @@
+/*
+  Pretend servers, for what a real one can't be made to do: answers cut in
+  the middle, too slow, too long or wrong, throttling, and AWS's own
+  errors. Ports from 23910 on.
+*/
+
+import aws
+import env
+import fs
+import http
+import net
+import s3
+import time
+
+// ================================================================ a pretend server
+
+// What it does with one request.
+enum Turn {
+  // Reads the request and sends these bytes.
+  Say(text: String)
+
+  // The same, then closes the connection.
+  SayAndClose(text: String)
+
+  // Reads the request, answers nothing and closes.
+  HangUp
+
+  // Reads the request and answers nothing for as long as the test lasts.
+  Silence
+
+  // Sends these bytes one by one, 40 ms apart.
+  Drip(text: String)
+
+  // Answers and closes without reading the body.
+  Refuse(text: String)
+
+  // Never reads.
+  Deaf
+}
+
+// Plays `turns`, one per request, over as many connections as it takes.
+// Gives the requests' heads and bodies as they come.
+fn pretend(port: Int, turns: List[Turn]) -> Channel[String] {
+  let seen: Channel[String] = channel()
+  let next: Channel[Turn] = channel()
+  for t in turns {
+    next.send(t)
+  }
+  next.close()
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn accept_all(l, next, seen)
+  seen
+}
+
+fn accept_all(l: net.Listener, next: Channel[Turn], seen: Channel[String]) {
+  while true {
+    match l.accept() {
+      some(c) -> spawn play(c, next, seen)
+      none -> return
+    }
+  }
+}
+
+fn play(c: net.Conn, next: Channel[Turn], seen: Channel[String]) {
+  var buf = ""
+  while true {
+    // The head.
+    while not buf.contains("\r\n\r\n") {
+      match c.read() {
+        some(more) -> buf = buf + more
+        none -> {
+          c.close()
+          return
+        }
+      }
+    }
+    let turn = next.receive() ?? HangUp
+    match turn {
+      Deaf -> {
+        time.sleep(5_000)
+        return
+      }
+      Refuse(text) -> {
+        c.write(text)
+        time.sleep(100)
+        c.close()
+        return
+      }
+      _ -> {}
+    }
+
+    let end = (buf.find("\r\n\r\n") ?? 0) + 4
+    let head = buf.slice(0, end)
+    let size = (header(head, "content-length")).to_int() ?? 0
+    while buf.len() < end + size {
+      match c.read() {
+        some(more) -> buf = buf + more
+        none -> {
+          c.close()
+          return
+        }
+      }
+    }
+    seen.send(buf.slice(0, end + size))
+    buf = buf.slice(end + size, buf.len())
+
+    match turn {
+      Say(text) -> c.write(text)
+      SayAndClose(text) -> {
+        c.write(text)
+        c.close()
+        return
+      }
+      Drip(text) -> {
+        for i in 0..text.len() {
+          if not c.write(text.slice(i, i + 1)) {
+            return
+          }
+          time.sleep(40)
+        }
+      }
+      Silence -> time.sleep(5_000)
+      _ -> {
+        c.close()
+        return
+      }
+    }
+  }
+}
+
+// The requests that came by now.
+fn so_far(seen: Channel[String]) -> List[String] {
+  var out: List[String] = []
+  while true {
+    match seen.receive_within(50).value() {
+      some(r) -> out.push(r)
+      none -> return out
+    }
+  }
+}
+
+fn header(head: String, name: String) -> String {
+  for line in head.split("\r\n") {
+    if line.lower().starts_with("{name}:") {
+      return line.slice(name.len() + 1, line.len()).trim()
+    }
+  }
+  ""
+}
+
+fn answer(code: Int, headers: List[String], body: String) -> String {
+  var out = "HTTP/1.1 {code} X\r\nContent-Length: {body.len()}\r\n"
+  for h in headers {
+    out = "{out}{h}\r\n"
+  }
+  "{out}\r\n{body}"
+}
+
+fn failing(code: Int, name: String) -> Turn {
+  Say(answer(code, ["x-amz-request-id: r7"], "<?xml version=\"1.0\"?><Error><Code>{name}</Code><Message>it went wrong</Message></Error>"))
+}
+
+fn session() -> aws.Session {
+  aws.session_with("ca-central-1", aws.credentials("AKIA", "secret", "")).with_timeout(400)
+}
+
+fn at(port: Int, s: s3.Settings) -> s3.Bucket {
+  var own = s
+  own.endpoint = "http://127.0.0.1:{port}"
+  let c = s3.client_with(session(), own) ?? panic("bad settings")
+  c.bucket("factures")
+}
+
+fn on(port: Int) -> s3.Bucket {
+  at(port, s3.Settings())
+}
+
+fn why(e: Error) -> String {
+  let kind = match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Unavailable -> "Unavailable"
+    _ -> "Failed"
+  }
+  "{kind}: {e.message}"
+}
+
+fn got(r: s3.Object!) -> String {
+  match r {
+    ok(o) -> o.body.to_string() ?? "?"
+    err(e) -> why(e)
+  }
+}
+
+fn put(b: s3.Bucket) -> String {
+  match b.put("a", "x".to_bytes()) {
+    ok(s) -> s.etag
+    err(e) -> why(e)
+  }
+}
+
+fn listed(r: s3.Page!) -> String {
+  match r {
+    ok(p) -> "{p.objects.len()} objects"
+    err(e) -> why(e)
+  }
+}
+
+let OBJECT = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"e1\"\r\n\r\n"
+
+// ================================================================ retries
+
+fn test_a_503_then_fine() {
+  let seen = pretend(23910, [failing(503, "SlowDown"), failing(500, "InternalError"), Say(answer(200, [], "hello"))])
+  assert_eq(got(on(23910).get("a")), "hello")
+  let first = seen.receive() ?? ""
+  assert(first.starts_with("GET /factures/a HTTP/1.1\r\n"))
+  assert(first.contains("host: 127.0.0.1:23910\r\n"))
+  assert(first.contains("/ca-central-1/s3/aws4_request"))
+}
+
+fn test_attempts_run_out() {
+  pretend(23911, [failing(503, "SlowDown"), failing(503, "SlowDown"), failing(503, "SlowDown"), Say(answer(200, [], "never"))])
+  assert_eq(got(on(23911).get("a")), "Unavailable: s3: GetObject factures/a: it went wrong [SlowDown]")
+}
+
+fn test_no_answer_is_tried_again_when_its_safe() {
+  let seen = pretend(23912, [HangUp, Say(answer(200, ["ETag: \"e\""], "")), HangUp])
+  assert_eq(put(on(23912)), "e")
+
+  // Not a conditional one: the first may have worked.
+  match on(23912).put_with("a", "x".to_bytes(), s3.PutOptions(if_none_match: "*")) {
+    ok(_s) -> panic("no answer came")
+    err(e) -> {
+      assert(why(e).starts_with("Unavailable: s3: PutObject factures/a: the server closed the connection without answering"))
+      assert_eq(e.fields["maybe_done"] ?? "", "yes")
+    }
+  }
+  seen.receive()
+  seen.receive()
+  assert(header(seen.receive() ?? "", "if-none-match") == "*")
+}
+
+// A 500 may have been done: a request with a condition isn't sent again,
+// though a 503 is.
+fn test_what_may_have_been_done_isnt_repeated() -> ! {
+  pretend(23913, [failing(503, "SlowDown"), failing(500, "InternalError"), Say(answer(200, [], ""))])
+  match on(23913).put_with("a", "x".to_bytes(), s3.PutOptions(if_match: "e1")) {
+    ok(_s) -> panic("repeated")
+    err(e) -> assert_eq(e.fields["status"] ?? "", "500")
+  }
+}
+
+// A connection kept from before that the server closed just then: another
+// one is used at once.
+fn test_a_kept_connection_gone_stale() {
+  let seen = pretend(23914, [Say(answer(200, [], "one")), HangUp, Say(answer(200, [], "two")), SayAndClose(answer(200, [], "three")), Say(answer(200, [], "four"))])
+  let b = on(23914)
+  for want in ["one", "two", "three"] {
+    assert_eq(got(b.get("a")), want)
+  }
+  // Closed after its answer: noticed before it's used.
+  time.sleep(50)
+  assert_eq(got(b.get("a")), "four")
+  assert_eq(so_far(seen).len(), 5)
+}
+
+fn test_nobody_there() {
+  let r = got(on(23915).get("a"))
+  assert(r.starts_with("Unavailable: s3: GetObject factures/a: "))
+}
+
+// ================================================================ time limits
+
+fn test_a_silent_server() {
+  pretend(23916, [Silence, Silence, Silence])
+  let t = time.now_ms()
+  assert_eq(got(on(23916).get("a")), "Unavailable: s3: GetObject factures/a: no answer within 400 ms")
+  assert(time.now_ms() - t < 3_000)
+}
+
+// A list's whole answer has the time limit, however it trickles in.
+fn test_an_answer_that_drips() {
+  let slow = Drip(answer(200, [], "<ListBucketResult></ListBucketResult>"))
+  pretend(23917, [slow, slow, slow])
+  assert(listed(on(23917).list(s3.ListOptions())).starts_with("Unavailable: s3: ListObjectsV2 factures: no answer within"))
+}
+
+fn test_a_server_that_stops_reading() {
+  pretend(23918, [Deaf])
+  var b = on(23918)
+  b.client.session = b.client.session.with_attempts(1)
+  var big = "0123456789abcdef".to_bytes()
+  for _ in 0..20 {
+    big = big + big
+  }
+  match b.put("a", big) {
+    ok(_s) -> panic("nobody read it")
+    err(e) -> assert_eq(why(e), "Unavailable: s3: PutObject factures/a: the server stopped reading for 400 ms")
+  }
+}
+
+// Refused before the body is sent whole: the refusal is what's told.
+fn test_a_refusal_before_the_end() {
+  pretend(23919, [Refuse(answer(403, [], "<Error><Code>AccessDenied</Code><Message>no</Message></Error>"))])
+  var b = on(23919)
+  b.client.session = b.client.session.with_attempts(1)
+  var big = "0123456789abcdef".to_bytes()
+  for _ in 0..19 {
+    big = big + big
+  }
+  match b.put("a", big) {
+    ok(_s) -> panic("it was refused")
+    err(e) -> assert(why(e).starts_with("Forbidden: ") or why(e).starts_with("Unavailable: "))
+  }
+}
+
+fn test_a_limit_for_the_whole_download() {
+  pretend(23920, [Drip("{OBJECT}0123456789")])
+  var own = s3.Settings(total_ms: 200)
+  own.endpoint = "http://127.0.0.1:23920"
+  let c = s3.client_with(session().with_timeout(5_000), own) ?? panic("settings")
+  assert_eq(got(c.bucket("b").get("a")), "Unavailable: s3: GetObject b/a: the answer stopped coming")
+}
+
+// ================================================================ downloads that break
+
+fn rest(from: Int, text: String) -> Turn {
+  Say("HTTP/1.1 206 Partial\r\nContent-Length: {text.len()}\r\nContent-Range: bytes {from}-9/10\r\nETag: \"e1\"\r\n\r\n{text}")
+}
+
+fn test_a_cut_download_goes_on() {
+  let seen = pretend(23921, [SayAndClose("{OBJECT}0123"), rest(4, "456789")])
+  assert_eq(got(on(23921).get("a")), "0123456789")
+  seen.receive()
+  let again = seen.receive() ?? ""
+  assert_eq(header(again, "range"), "bytes=4-9")
+  assert_eq(header(again, "if-match"), "\"e1\"")
+}
+
+fn test_a_cut_range_goes_on() {
+  let part = "HTTP/1.1 206 Partial\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/10\r\nETag: \"e1\"\r\n\r\n"
+  let seen = pretend(23922, [SayAndClose("{part}23"), Say("HTTP/1.1 206 Partial\r\nContent-Length: 2\r\nContent-Range: bytes 4-5/10\r\n\r\n45")])
+  assert_eq(got(on(23922).get_with("a", s3.GetOptions(range: "bytes=2-5"))), "2345")
+  seen.receive()
+  assert_eq(header(seen.receive() ?? "", "range"), "bytes=4-5")
+}
+
+fn test_a_download_cut_every_time() {
+  pretend(23923, [SayAndClose("{OBJECT}0"), SayAndClose("HTTP/1.1 206 P\r\nContent-Length: 9\r\nContent-Range: bytes 1-9/10\r\n\r\n1"), SayAndClose("HTTP/1.1 206 P\r\nContent-Length: 8\r\nContent-Range: bytes 2-9/10\r\n\r\n2")])
+  assert_eq(got(on(23923).get("a")), "Unavailable: s3: GetObject factures/a: the connection closed in the middle of the answer, after 3 of 10 bytes")
+}
+
+// The attempts count afresh after another megabyte.
+fn test_progress_counts() {
+  var mb = "0123456789abcdef"
+  for _ in 0..16 {
+    mb = mb + mb
+  }
+  let size = 4 * mb.len()
+  var turns = [SayAndClose("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nETag: \"e\"\r\n\r\n{mb}")]
+  for i in 1..4 {
+    turns.push(SayAndClose("HTTP/1.1 206 P\r\nContent-Length: {size - i * mb.len()}\r\nContent-Range: bytes {i * mb.len()}-{size - 1}/{size}\r\n\r\n{mb}"))
+  }
+  pretend(23924, turns)
+  var b = on(23924)
+  b.client.session = b.client.session.with_attempts(2)
+  assert_eq(got(b.get("a")).len(), size)
+}
+
+fn test_the_object_changed_meanwhile() {
+  pretend(23925, [SayAndClose("{OBJECT}0123"), failing(412, "PreconditionFailed")])
+  assert_eq(got(on(23925).get("a")), "Conflict: s3: GetObject factures/a: it went wrong [PreconditionFailed]")
+}
+
+fn test_another_range_than_asked() {
+  pretend(23926, [SayAndClose("{OBJECT}0123"), rest(3, "3456789")])
+  assert_eq(got(on(23926).get("a")), "Failed: s3: GetObject factures/a: the server answered another range than the one asked for")
+}
+
+fn test_a_cut_download_without_an_etag() {
+  pretend(23927, [SayAndClose("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123")])
+  assert_eq(got(on(23927).get("a")), "Unavailable: s3: GetObject factures/a: the connection closed in the middle of the answer")
+}
+
+fn test_a_file_is_removed_when_it_fails() -> ! {
+  pretend(23928, [SayAndClose("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123"), failing(404, "NoSuchKey"), Say(answer(200, [], "x"))])
+  let path = "{env.get("TMPDIR") ?? "/tmp"}/binx-s3-cut-{time.now().unix_ms()}"
+  let b = on(23928)
+  match b.get_file("a", path, s3.GetOptions()) {
+    ok(_i) -> panic("it was cut")
+    err(_e) -> assert(not fs.exists(path))
+  }
+  // Nothing to download: the file isn't touched.
+  fs.write(path, "mine")?
+  match b.get_file("a", path, s3.GetOptions()) {
+    ok(_i) -> panic("it isn't there")
+    err(e) -> assert_eq(why(e), "NotFound: s3: GetObject factures/a: it went wrong [NoSuchKey]")
+  }
+  assert_eq(fs.read(path)?, "mine")
+  fs.remove(path)?
+
+  // A folder that isn't there.
+  match b.get_file("a", "/nowhere-binx/a", s3.GetOptions()) {
+    ok(_i) -> panic("no such folder")
+    err(e) -> assert(e.message.contains("/nowhere-binx/a"))
+  }
+}
+
+fn test_a_sink_that_fails() {
+  pretend(23929, [Say(answer(200, [], "hello"))])
+  match on(23929).get_to("a", fn(_b: Bytes) -> ! { Failed("the disk is full") }, s3.GetOptions()) {
+    ok(_i) -> panic("the sink failed")
+    err(e) -> assert_eq(why(e), "Failed: the disk is full")
+  }
+}
+
+fn test_a_wrong_checksum() {
+  pretend(23930, [Say(answer(200, ["x-amz-checksum-sha256: ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="], "abd")), Say(answer(200, ["x-amz-checksum-sha256: ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=-2"], "abd"))])
+  let b = on(23930)
+  assert_eq(got(b.get("a")), "Failed: s3: GetObject factures/a: the bytes received don't match the object's SHA-256")
+  // One of a multipart upload is of its parts.
+  assert_eq(got(b.get("a")), "abd")
+}
+
+fn test_too_big_for_memory() {
+  let long = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n01234567\r\n8\r\n01234567\r\n0\r\n\r\n"
+  pretend(23931, [Say(answer(200, [], "0123456789")), Say(long)])
+  let b = at(23931, s3.Settings(max_size: 9))
+  assert_eq(got(b.get("a")), "Invalid: s3: GetObject factures/a: 10 bytes, more than the 9 allowed in memory (max_size): use get_to or get_file")
+  assert_eq(got(b.get("a")), "Invalid: s3: GetObject factures/a: more than the 9 bytes allowed in memory (max_size): use get_to or get_file")
+}
+
+// ================================================================ answers in chunks, and broken ones
+
+fn chunks(body: String) -> Turn {
+  Say("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}")
+}
+
+fn test_chunks() {
+  let seen = pretend(23932, [chunks("4;x=1\r\nMont\r\nA\r\nreal Laval\r\n0\r\nTrailer: 1\r\n\r\n"), Drip("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"), Say(answer(200, [], "same connection"))])
+  var b = on(23932)
+  b.client.session = b.client.session.with_timeout(5_000)
+  assert_eq(got(b.get("a")), "Montreal Laval")
+  assert_eq(got(b.get("a")), "ab")
+  assert_eq(got(b.get("a")), "same connection")
+  assert_eq(so_far(seen).len(), 3)
+}
+
+fn test_broken_answers() {
+  var endless = "0\r\n"
+  for i in 0..200 {
+    endless = "{endless}h{i}: x\r\n"
+  }
+  var long = "aaaaaaaaaaaaaaaa"
+  for _ in 0..13 {
+    long = long + long
+  }
+  let turns = [
+    chunks("4\r\nMontreal\r\n0\r\n\r\n"),
+    chunks("zz\r\nMont\r\n"),
+    chunks("\r\n"),
+    chunks("-1\r\n"),
+    chunks(endless),
+    chunks(long),
+    Say("HTTP/1.1 200 OK\r\nContent-Length: ten\r\n\r\n"),
+    Say("HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\n"),
+    Say("SSH-2.0-OpenSSH_9.9\r\n\r\n"),
+    Say("HTTP/1.1 200 OK\r\nx: {long}"),
+    SayAndClose("HTTP/1.1 200 OK\r\nContent-"),
+    Say("HTTP/1.1 200 OK\r\n\r\nno length"),
+    SayAndClose("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nMo"),
+    SayAndClose("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nMont\r\n0\r\n"),
+  ]
+  let wants = [
+    "a chunk of the answer isn't as long as it says",
+    "a chunk's size isn't a number: zz",
+    "a chunk's size isn't a number: ",
+    "a chunk's size isn't a number: -1",
+    "the answer never ends",
+    "a line of the answer is longer than 8192 bytes",
+    "the answer's length isn't a number: ten",
+    "the answer's length isn't a number: -5",
+    "the server's answer isn't HTTP",
+    "the answer's head is larger than 65536 bytes",
+    "the server closed the connection in the middle of its answer",
+    "the answer doesn't say how long it is",
+    "the connection closed in the middle of the answer",
+    "the connection closed in the middle of the answer",
+  ]
+  pretend(23933, turns)
+  var b = on(23933)
+  b.client.session = b.client.session.with_attempts(1)
+  for want in wants {
+    let r = got(b.get("a"))
+    if not r.ends_with("s3: GetObject factures/a: {want}") {
+      panic("wanted {want}, got {r}")
+    }
+  }
+}
+
+fn test_100_continue_comes_first() {
+  pretend(23934, [Say("HTTP/1.1 100 Continue\r\n\r\n{answer(200, [], "hello")}")])
+  assert_eq(got(on(23934).get("a")), "hello")
+}
+
+// ================================================================ XML that isn't what was asked for
+
+fn test_wrong_xml() {
+  let body = "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
+  pretend(23935, [
+    Say(answer(200, [], "")),
+    Say(answer(200, [], "<html>")),
+    Say(answer(200, [], "<Other/>")),
+    Say(answer(200, [], body)),
+    Say(answer(200, [], "<ListBucketResult><Contents><Key>a</Key><Size>big</Size></Contents></ListBucketResult>")),
+    Say(answer(200, [], "<ListBucketResult><Contents><Key>a%2Bb</Key><Size>3</Size></Contents></ListBucketResult>")),
+    Say("HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n"),
+    chunks("1000001\r\nabc"),
+  ])
+  let b = on(23935)
+  assert(listed(b.list(s3.ListOptions())).starts_with("Failed: s3: ListObjectsV2 factures: the answer isn't XML"))
+  assert(listed(b.list(s3.ListOptions())).starts_with("Failed: s3: ListObjectsV2 factures: the answer isn't XML"))
+  assert_eq(listed(b.list(s3.ListOptions())), "Failed: s3: ListObjectsV2 factures: the answer is <Other>, not <ListBucketResult>")
+  assert_eq(listed(b.list(s3.ListOptions())), "Failed: s3: ListObjectsV2 factures: the answer says there's more, but not how to get it")
+  assert_eq(listed(b.list(s3.ListOptions())), "Failed: s3: ListObjectsV2 factures: the answer has an object without a size")
+  // Without EncodingType, keys are as they are.
+  let p = b.list(s3.ListOptions()) ?? panic("a page")
+  assert_eq(p.objects[0].key, "a+b".replace("+", "%2B"))
+  // Longer than a list can be: known at once, or on the way.
+  assert_eq(listed(b.list(s3.ListOptions())), "Invalid: the answer is larger than 16777216 bytes")
+  assert_eq(listed(b.list(s3.ListOptions())), "Invalid: the answer is larger than 16777216 bytes")
+}
+
+fn test_lists_that_never_end() {
+  let page = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken></ListBucketResult>"
+  let other = page.replace("t1", "t2")
+  pretend(23936, [Say(answer(200, [], page)), Say(answer(200, [], page)), Say(answer(200, [], page)), Say(answer(200, [], other)), Say(answer(200, [], page))])
+  let r = match on(23936).list_all("") {
+    ok(_l) -> "?"
+    err(e) -> why(e)
+  }
+  assert_eq(r, "Failed: s3: ListObjectsV2 factures: the server gave the same page again")
+  let b = at(23936, s3.Settings(max_list: 3))
+  let s = match b.list_all("") {
+    ok(_l) -> "?"
+    err(e) -> why(e)
+  }
+  assert_eq(s, "Invalid: s3: factures: more than 3 objects (max_list)")
+}
+
+fn uploads(b: s3.Bucket) -> String {
+  match b.uploads("") {
+    ok(l) -> "{l.len()}"
+    err(e) -> why(e)
+  }
+}
+
+fn parts(b: s3.Bucket) -> String {
+  match b.upload("a", "id", s3.PutOptions()).parts() {
+    ok(l) -> "{l.len()}"
+    err(e) -> why(e)
+  }
+}
+
+fn test_uploads_and_parts_page_by_page() {
+  let u1 = "<ListMultipartUploadsResult><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><NextKeyMarker>a+b</NextKeyMarker><NextUploadIdMarker>i1</NextUploadIdMarker><Upload><Key>a+b</Key><UploadId>i1</UploadId></Upload></ListMultipartUploadsResult>"
+  let u2 = "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><Upload><Key>c</Key><UploadId>i2</UploadId></Upload></ListMultipartUploadsResult>"
+  let p1 = "<ListPartsResult><IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker><Part><PartNumber>1</PartNumber><ETag>\"e\"</ETag><Size>5</Size></Part></ListPartsResult>"
+  let p2 = "<ListPartsResult><Part><PartNumber>2</PartNumber></Part></ListPartsResult>"
+  let seen = pretend(23937, [
+    Say(answer(200, [], u1)),
+    Say(answer(200, [], u2)),
+    Say(answer(200, [], p1)),
+    Say(answer(200, [], p2)),
+    Say(answer(200, [], u1)),
+    Say(answer(200, [], u1)),
+    Say(answer(200, [], p1)),
+    Say(answer(200, [], p1)),
+    failing(403, "AccessDenied"),
+  ])
+  let b = on(23937)
+  assert_eq(uploads(b), "2")
+  seen.receive()
+  assert((seen.receive() ?? "").contains("&key-marker=a%20b&upload-id-marker=i1 "))
+  assert_eq(parts(b), "2")
+  assert_eq(uploads(b), "Failed: s3: ListMultipartUploads factures: the server gave the same page again")
+  assert_eq(parts(b), "Failed: s3: ListParts factures/a: the server gave the same page again")
+  assert_eq(uploads(b), "Forbidden: s3: ListMultipartUploads factures: it went wrong [AccessDenied]")
+}
+
+// ================================================================ failures after a 200
+
+fn copied(b: s3.Bucket) -> String {
+  match b.copy("a", "b") {
+    ok(s) -> s.etag
+    err(e) -> why(e)
+  }
+}
+
+fn test_copies_that_fail_after_200() {
+  let fine = "\n <?xml version=\"1.0\"?><CopyObjectResult><ETag>&quot;e9&quot;</ETag></CopyObjectResult>"
+  let late = "<Error><Code>InternalError</Code><Message>try again</Message></Error>"
+  pretend(23938, [
+    Say(answer(200, [], late)),
+    Say(answer(200, [], fine)),
+    Say(answer(200, [], late.replace("InternalError", "AccessDenied"))),
+    Say(answer(200, [], late.replace("InternalError", "Strange"))),
+    Say(answer(200, [], "<ErrorS")),
+    Say(answer(200, [], "")),
+  ])
+  let b = on(23938)
+  assert_eq(copied(b), "e9")
+  assert_eq(copied(b), "Forbidden: s3: CopyObject factures/b: try again [AccessDenied]")
+  assert_eq(copied(b), "Failed: s3: CopyObject factures/b: try again [Strange]")
+  assert_eq(copied(b), "Failed: s3: CopyObject factures/b: the answer can't be read")
+  assert_eq(copied(b), "Failed: s3: CopyObject factures/b: the answer can't be read")
+}
+
+fn completed(b: s3.Bucket) -> Error {
+  match b.upload("a", "id", s3.PutOptions()).complete([s3.Part(1, "e", 5, "")]) {
+    ok(_s) -> panic("it failed")
+    err(e) -> e
+  }
+}
+
+fn test_completing_isnt_repeated() {
+  let late = "<Error><Code>InternalError</Code><Message>oops</Message></Error>"
+  pretend(23939, [Say(answer(200, [], late)), HangUp, Say(answer(200, [], "")), SayAndClose("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n<Comp")])
+  let b = on(23939)
+  assert_eq(why(completed(b)), "Unavailable: s3: CompleteMultipartUpload factures/a: oops [InternalError]")
+  for _ in 0..3 {
+    assert_eq(completed(b).fields["maybe_done"] ?? "", "yes")
+  }
+}
+
+// ================================================================ uploads that fail
+
+fn ending(port: Int, turns: List[Turn], blocks: Int) -> String {
+  let seen = pretend(port, turns)
+  let own = s3.Settings(part_size: 5 * 1024 * 1024, parallel: 1)
+  var b = at(port, own)
+  b.client.session = b.client.session.with_timeout(3_000)
+  let from: Channel[Bytes!] = channel()
+  var block = "0123456789abcdef".to_bytes()
+  for _ in 0..18 {
+    block = block + block
+  }
+  for _ in 0..blocks {
+    from.send(block)
+  }
+  if blocks < 3 {
+    let bad: Bytes! = Failed("the disk is gone")
+    from.send(bad)
+  }
+  from.close()
+  let r = b.put_from("a", fn() -> Bytes?! {
+    match from.receive() {
+      some(x) -> x?
+      none -> none
+    }
+  }, s3.PutOptions())
+  let told = match r {
+    ok(s) -> s.etag
+    err(e) -> why(e)
+  }
+  var ops: List[String] = []
+  for one in so_far(seen) {
+    ops.push(one.slice(0, one.find(" HTTP/") ?? 0).replace("/factures/a", ""))
+  }
+  "{told} | {ops.join(", ")}"
+}
+
+fn test_an_upload_that_fails_is_aborted() {
+  let begun = Say(answer(200, [], "<InitiateMultipartUploadResult><UploadId>u 1</UploadId></InitiateMultipartUploadResult>"))
+  let gone = Say("HTTP/1.1 204 No Content\r\n\r\n")
+  assert_eq(ending(23940, [begun, failing(403, "AccessDenied"), gone], 3), "Forbidden: s3: UploadPart factures/a: it went wrong [AccessDenied] | POST ?uploads=, PUT ?partNumber=1&uploadId=u%201, DELETE ?uploadId=u%201")
+  // What's being sent can fail too: before the first part, or after it.
+  assert_eq(ending(23941, [], 0), "Failed: the disk is gone | ")
+  assert_eq(ending(23942, [begun, Say(answer(200, ["ETag: \"p1\""], "")), gone], 2), "Failed: the disk is gone | POST ?uploads=, PUT ?partNumber=1&uploadId=u%201, DELETE ?uploadId=u%201")
+  // A server that starts nothing.
+  assert_eq(ending(23943, [Say(answer(200, [], "<InitiateMultipartUploadResult/>"))], 3), "Failed: s3: CreateMultipartUpload factures/a: the answer has no upload id | POST ?uploads=")
+}
+
+// ================================================================ failures, as AWS says them
+
+fn test_kinds() {
+  let codes = [301, 400, 400, 401, 403, 403, 404, 405, 409, 412, 416, 501]
+  let names = ["PermanentRedirect", "ExpiredToken", "MalformedXML", "Odd", "SignatureDoesNotMatch", "AccessDenied", "NoSuchKey", "MethodNotAllowed", "OperationAborted", "PreconditionFailed", "InvalidRange", "NotImplemented"]
+  let kinds = ["Invalid", "Unauthorized", "Invalid", "Unauthorized", "Unauthorized", "Forbidden", "NotFound", "Invalid", "Conflict", "Conflict", "Invalid", "Unavailable"]
+  var turns: List[Turn] = []
+  for i in 0..codes.len() {
+    turns.push(failing(codes[i], names[i]))
+  }
+  pretend(23944, turns)
+  let b = on(23944)
+  for i in 0..codes.len() {
+    assert_eq(got(b.get("a")), "{kinds[i]}: s3: GetObject factures/a: it went wrong [{names[i]}]")
+  }
+}
+
+fn test_failures_without_a_body() {
+  let empty = [304, 403, 404, 412, 416, 418]
+  var turns: List[Turn] = []
+  for c in empty {
+    turns.push(Say("HTTP/1.1 {c} X\r\nContent-Length: 0\r\n\r\n"))
+  }
+  turns.push(Say("HTTP/1.1 502 X\r\nContent-Type: text/html\r\nContent-Length: 600\r\n\r\n<html>"))
+  turns.push(Say("HTTP/1.1 404 X\r\nContent-Length: 0\r\n\r\n"))
+  pretend(23945, turns)
+  var b = on(23945)
+  b.client.session = b.client.session.with_attempts(1)
+  var out: List[String] = []
+  for _ in 0..7 {
+    out.push(got(b.get("a")).replace("s3: GetObject factures/a: ", ""))
+  }
+  assert_eq(out.join("\n"), "Conflict: it hasn't changed [NotModified]\nForbidden: not allowed [AccessDenied]\nNotFound: it doesn't exist [NotFound]\nConflict: a condition doesn't hold [PreconditionFailed]\nInvalid: HTTP status 416 [InvalidRange]\nInvalid: HTTP status 418\nUnavailable: HTTP status 502")
+  assert_eq(listed(b.list(s3.ListOptions())), "NotFound: s3: ListObjectsV2 factures: it doesn't exist [NoSuchBucket]")
+}
+
+fn test_the_wrong_region() {
+  pretend(23946, [Say(answer(301, ["x-amz-bucket-region: eu-west-1"], "")), Say(answer(400, [], "<Error><Code>AuthorizationHeaderMalformed</Code><Message>wrong region</Message><Region>us-east-2</Region></Error>"))])
+  let b = on(23946)
+  assert_eq(got(b.get("a")), "Invalid: s3: GetObject factures/a: HTTP status 301 (the bucket is in eu-west-1: use session.in_region(\"eu-west-1\"))")
+  match b.get("a") {
+    ok(_o) -> panic("another region")
+    err(e) -> assert_eq(e.fields["region"] ?? "", "us-east-2")
+  }
+}
+
+// S3 refuses a clock that's off, and its answer says what time it is.
+fn test_a_clock_thats_off() {
+  let refused = Say(answer(403, ["Date: Fri, 24 May 2013 00:00:00 GMT"], "<Error><Code>RequestTimeTooSkewed</Code><Message>late</Message></Error>"))
+  let seen = pretend(23947, [refused, Say(answer(200, [], "fine")), refused, refused])
+  let b = on(23947)
+  assert_eq(got(b.get("a")), "fine")
+  seen.receive()
+  assert(header(seen.receive() ?? "", "x-amz-date").starts_with("20130524T0000"))
+  // Once per call.
+  assert_eq(got(b.get("a")), "Unauthorized: s3: GetObject factures/a: late [RequestTimeTooSkewed]")
+}
+
+// ================================================================ tracing
+
+fn test_calls_are_traced() {
+  pretend(23948, [failing(503, "SlowDown"), Say(answer(200, [], "x")), failing(403, "AccessDenied"), Say(answer(200, [], "<ListAllMyBucketsResult/>"))])
+  let spans: Channel[String] = channel()
+  let s = session().traced(fn(a: List[String]) -> String {
+    spans.send(a.join(" "))
+    "t"
+  }, fn(token: String, a: List[String]) { spans.send("{token} {a.join(" ")}") })
+  let c = s3.client_with(s, s3.Settings(endpoint: "http://127.0.0.1:23948")) ?? panic("settings")
+  got(c.bucket("b").get("k"))
+  got(c.bucket("b").get("k"))
+  assert_eq((c.buckets() ?? panic("no buckets")).len(), 0)
+  assert_eq(spans.receive() ?? "", "rpc.system aws-api rpc.service s3 rpc.method GetObject cloud.region ca-central-1 server.address 127.0.0.1:23948 aws.s3.bucket b aws.s3.key k")
+  assert_eq(spans.receive() ?? "", "t aws.attempts 2")
+  spans.receive()
+  assert_eq(spans.receive() ?? "", "t error.type AccessDenied error.message s3: GetObject b/k: it went wrong [AccessDenied] aws.request_id r7 http.response.status_code 403")
+  assert(not (spans.receive() ?? "").contains("aws.s3.bucket"))
+}
+
+// ================================================================ proxies
+
+fn proxied(port: Int, endpoint: String) -> s3.Bucket {
+  env.set("HTTP_PROXY", "http://127.0.0.1:{port}") catch _ {}
+  env.set("HTTPS_PROXY", "http://127.0.0.1:{port}") catch _ {}
+  let s = session().with_attempts(1)
+  (s3.client_with(s, s3.Settings(endpoint: endpoint, connect_ms: 1_000)) ?? panic("settings")).bucket("b")
+}
+
+fn test_through_a_proxy() {
+  let seen = pretend(23949, [Say(answer(200, [], "by proxy")), Say(answer(403, [], "")), HangUp, Say("HTTP/1.1 200 Connection established\r\n\r\nnot TLS at all, and never will be")])
+  let plain = proxied(23949, "http://s3.example.com")
+  assert_eq(got(plain.get("a")), "by proxy")
+  assert((seen.receive() ?? "").starts_with("GET http://s3.example.com/b/a HTTP/1.1\r\n"))
+
+  let secure = proxied(23949, "https://s3.example.com")
+  assert_eq(got(secure.get("a")), "Unavailable: s3: GetObject b/a: the proxy 127.0.0.1:23949 refused the tunnel: HTTP 403")
+  assert((seen.receive() ?? "").starts_with("CONNECT s3.example.com:443 HTTP/1.1\r\n"))
+  assert(got(secure.get("a")).starts_with("Unavailable: s3: GetObject b/a: the proxy 127.0.0.1:23949: "))
+  assert(got(secure.get("a")).starts_with("Unavailable: s3: GetObject b/a: "))
+  assert(got(proxied(23950, "http://s3.example.com").get("a")).starts_with("Unavailable: s3: GetObject b/a: the proxy: "))
+}
+
+// ================================================================ TLS
+
+/*
+  The certificate, for "localhost", is made by test.sh in testdata/tls.
+*/
+fn test_over_tls() -> ! {
+  let l = tls_server(23951)
+  assert(l)
+  let own = s3.Settings(endpoint: "https://localhost:23951", ca_file: "testdata/tls/cert.pem")
+  let b = s3.client_with(session(), own)?.bucket("b")
+  assert_eq(got(b.get("a")), "GET /b/a")
+  assert_eq(got(b.get("b")), "GET /b/b")
+  assert_eq(got(b.get("last")), "GET /b/last")
+  assert_eq(got(b.get("c")), "GET /b/c")
+
+  // An authority this computer doesn't know.
+  let stranger = s3.client_with(session().with_attempts(1), s3.Settings(endpoint: "https://localhost:23951"))?.bucket("b")
+  assert(got(stranger.get("a")).starts_with("Unavailable: s3: GetObject b/a: "))
+}
+
+fn tls_server(port: Int) -> Bool {
+  spawn serve_tls(port)
+  time.sleep(200)
+  true
+}
+
+fn serve_tls(port: Int) {
+  http.serve_tls(port, "testdata/tls/cert.pem", "testdata/tls/key.pem", fn(r) => tls_answer(r)) catch e { panic(e.message) }
+}
+
+// ================================================================ and the rest
+
+fn test_a_bucket_in_another_region() -> ! {
+  let seen = pretend(23952, [Say(answer(200, [], "")), failing(500, "InternalError")])
+  let c = on(23952).client
+  c.create_bucket("factures")?
+  assert((seen.receive() ?? "").ends_with("<LocationConstraint>ca-central-1</LocationConstraint></CreateBucketConfiguration>"))
+  // It may have been created: not asked twice.
+  match c.create_bucket("factures") {
+    ok -> panic("a 500")
+    err(e) -> assert_eq(e.fields["status"] ?? "", "500")
+  }
+}
+
+fn buckets(c: s3.Client) -> String {
+  match c.buckets() {
+    ok(l) -> "{l.len()}"
+    err(e) -> why(e)
+  }
+}
+
+fn test_a_list_of_buckets_that_isnt_one() {
+  pretend(23953, [Say(answer(200, [], "nothing")), Say(answer(200, [], "<Html/>"))])
+  let c = on(23953).client
+  assert(buckets(c).starts_with("Failed: s3: ListBuckets: the answer isn't XML: "))
+  assert_eq(buckets(c), "Failed: s3: ListBuckets: the answer is <Html>, not <ListAllMyBucketsResult>")
+}
+
+fn test_some_not_deleted() -> ! {
+  let seen = pretend(23954, [Say(answer(200, [], "<DeleteResult><Error><Key>b</Key><Code>AccessDenied</Code><Message>locked</Message></Error></DeleteResult>"))])
+  let left = on(23954).delete_many(["a", "b<"])?
+  assert_eq(left.len(), 1)
+  assert_eq("{left[0].key} {left[0].code} {left[0].message}", "b AccessDenied locked")
+  let asked = seen.receive() ?? ""
+  assert(asked.starts_with("POST /factures?delete= HTTP/1.1\r\n") or asked.starts_with("POST /factures/?delete= HTTP/1.1\r\n"))
+  assert(asked.contains("<Object><Key>a</Key></Object><Object><Key>b&lt;</Key></Object>"))
+  assert(header(asked, "content-md5") != "")
+}
+
+// Silence on a connection kept from before isn't a closed connection.
+fn test_silence_on_a_kept_connection() {
+  pretend(23955, [Say(answer(200, [], "one")), Silence])
+  var b = on(23955)
+  b.client.session = b.client.session.with_attempts(1)
+  assert_eq(got(b.get("a")), "one")
+  assert_eq(got(b.get("a")), "Unavailable: s3: GetObject factures/a: no answer within 400 ms")
+}
+
+fn test_too_many_parts() {
+  let p = Say(answer(200, ["ETag: \"p\""], ""))
+  pretend(23956, [p, p, p])
+  let up = on(23956).upload("a", "id", s3.PutOptions())
+  var g = s3.Gatherer(next: fn() -> Bytes?! { "12345".to_bytes() }, size: 5, most: 2)
+  g.step()
+  match up.send_parts(g, 2) {
+    ok(_s) -> panic("it never ends")
+    err(e) -> assert_eq(why(e), "Invalid: s3: a: more than 2 parts of 5 bytes: choose a bigger part_size")
+  }
+}
+
+fn refuse() -> ! {
+  Forbidden("binx.json's \"strict_network\" doesn't list it")
+}
+
+fn test_a_server_binx_json_doesnt_allow() {
+  let a = s3.Ask(op: "GetObject", method: "GET")
+  refuse() catch e {
+    assert_eq(why(s3.no_connection(a, e)), "Forbidden: binx.json's \"strict_network\" doesn't list it")
+  }
+}
+
+// The one called "last" ends its connection.
+fn tls_answer(r: http.Request) -> http.Response {
+  let a = http.text("{r.method} {r.path}")
+  if r.path.ends_with("last") { a.with_header("Connection", "close") } else { a }
+}

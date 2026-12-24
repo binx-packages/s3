@@ -1,0 +1,194 @@
+// Addresses, settings, names, and the small pieces: nothing here needs a
+// server.
+
+import aws
+import env
+import fs
+import gzip
+import s3
+import time
+
+fn session() -> aws.Session {
+  aws.session_with("ca-central-1", aws.credentials("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", ""))
+}
+
+fn with(s: s3.Settings) -> s3.Client {
+  s3.client_with(session(), s) ?? panic("bad settings")
+}
+
+// Where a link to `key` goes, without its query.
+fn link(c: s3.Client, bucket: String, key: String) -> String {
+  match c.bucket(bucket).presign_get(key, 60) {
+    ok(url) -> url.slice(0, url.find("?") ?? url.len())
+    err(e) -> e.message
+  }
+}
+
+fn at(endpoint: String, a: s3.Address) -> s3.Client {
+  with(s3.Settings(endpoint: endpoint, address: a))
+}
+
+// ================================================================ addresses
+
+fn test_aws_addresses() {
+  let c = with(s3.Settings())
+  assert_eq(link(c, "factures", "2026/a b.txt"), "https://factures.s3.ca-central-1.amazonaws.com/2026/a%20b.txt")
+  // A dot would break the certificate, and capitals the host's name.
+  assert_eq(link(c, "factures.qc", "a"), "https://s3.ca-central-1.amazonaws.com/factures.qc/a")
+  assert_eq(link(c, "Old_Bucket", "a"), "https://s3.ca-central-1.amazonaws.com/Old_Bucket/a")
+}
+
+fn test_addresses_of_other_servers() {
+  assert_eq(link(at("http://127.0.0.1:9000/", s3.Auto), "b", "a//é"), "http://127.0.0.1:9000/b/a//%C3%A9")
+  assert_eq(link(at("https://s3.example.com/store", s3.Auto), "bucket", "a"), "https://s3.example.com/store/bucket/a")
+  assert_eq(link(at("https://s3.example.com:8443", s3.HostStyle), "bucket", "a"), "https://bucket.s3.example.com:8443/a")
+  assert_eq(link(at("https://s3.ca-central-1.amazonaws.com", s3.PathStyle), "bucket", "a"), "https://s3.ca-central-1.amazonaws.com/bucket/a")
+  assert_eq(link(at("http://[::1]:9000", s3.Auto), "bucket", "a"), "http://[::1]:9000/bucket/a")
+  assert(link(at("https://s3.example.com", s3.HostStyle), "Not_DNS", "a").contains("can't be part of a host name"))
+}
+
+fn test_addresses_from_the_environment() {
+  env.set("AWS_USE_DUALSTACK_ENDPOINT", "true") catch _ {}
+  assert_eq(link(with(s3.Settings()), "bucket", "a"), "https://bucket.s3.dualstack.ca-central-1.amazonaws.com/a")
+  let china = s3.client_with(session().in_region("cn-north-1"), s3.Settings()) ?? panic("china")
+  assert_eq(link(china, "bucket", "a"), "https://bucket.s3.dualstack.cn-north-1.amazonaws.com.cn/a")
+  env.set("AWS_ENDPOINT_URL_S3", "http://minio.example.com:9000") catch _ {}
+  assert_eq(link(with(s3.Settings()), "bucket", "a"), "http://minio.example.com:9000/bucket/a")
+}
+
+fn test_a_client_from_the_environment() -> ! {
+  for pair in [["AWS_REGION", "ca-central-1"], ["AWS_ACCESS_KEY_ID", "AKIA"], ["AWS_SECRET_ACCESS_KEY", "secret"], ["AWS_ENDPOINT_URL_S3", ""], ["AWS_ENDPOINT_URL", ""], ["AWS_PROFILE", ""], ["HOME", "/nonexistent-binx-home"]] {
+    env.set(pair[0], pair[1])?
+  }
+  assert_eq(link(s3.client()?, "bucket", "a"), "https://bucket.s3.ca-central-1.amazonaws.com/a")
+}
+
+// ================================================================ settings and names refused
+
+fn refused(s: s3.Settings) -> String {
+  match s3.client_with(session(), s) {
+    ok(_c) -> "accepted"
+    err(e) -> e.message
+  }
+}
+
+fn test_bad_settings() {
+  assert(refused(s3.Settings(part_size: 1000)).contains("5 MB to 5 GB"))
+  assert(refused(s3.Settings(parallel: 0)).contains("at least 1"))
+  assert(refused(s3.Settings(endpoint: "minio:9000")).contains("the endpoint"))
+  assert(refused(s3.Settings(endpoint: "http://minio:9000/?a=1")).contains("can't have a query"))
+}
+
+fn test_bad_names() -> ! {
+  let c = with(s3.Settings())
+  for name in ["", "a/b", "evil.com:80", "a b", "..", "é", "a\nb"] {
+    assert(link(c, name, "a").contains("can't be a bucket's name"))
+  }
+  assert(link(c, "bucket", "").contains("from 1 to 1024 bytes"))
+  var long = "0123456789abcdef"
+  for _ in 0..7 {
+    long = long + long
+  }
+  assert(link(c, "bucket", long).contains("from 1 to 1024 bytes"))
+  for key in ["../other/secret", "a/./b", ".."] {
+    assert(link(c, "bucket", key).contains("servers take it for a folder"))
+  }
+  assert(link(c, "bucket", "a").contains("https://"))
+
+  // Links last 7 days at most.
+  match c.bucket("bucket").presign_put("a", 700_000) {
+    ok(_u) -> panic("too long")
+    err(e) -> assert(e.message.contains("7 days"))
+  }
+}
+
+fn put_refused(o: s3.PutOptions) -> String {
+  let c = with(s3.Settings(endpoint: "http://127.0.0.1:23999", connect_ms: 100))
+  match c.bucket("b").put_with("a", "x".to_bytes(), o) {
+    ok(_s) -> "stored"
+    err(e) -> e.message
+  }
+}
+
+fn test_a_header_cant_be_smuggled_in() {
+  assert(put_refused(s3.PutOptions(content_type: "text/plain\r\nx-amz-acl: public-read")).contains("content-type can't have line breaks"))
+  assert(put_refused(s3.PutOptions(headers: {"a: b\r\nc": "d"})).contains("can't have line breaks"))
+  assert(put_refused(s3.PutOptions(metadata: {"a": "b\nc"})).contains("metadata a can't have line breaks"))
+  assert(put_refused(s3.PutOptions(metadata: {"a b": "c"})).contains("not \"a b\""))
+}
+
+fn test_what_an_upload_link_needs() -> ! {
+  let p = with(s3.Settings()).bucket("bucket").presign_put_with("a", 60, s3.PutOptions(storage_class: "STANDARD_IA", if_none_match: "*"))?
+  assert_eq(p.headers["x-amz-storage-class"] ?? "", "STANDARD_IA")
+  assert(p.url.contains("X-Amz-SignedHeaders=host%3Bif-none-match%3Bx-amz-storage-class&"))
+}
+
+fn test_part_numbers() {
+  let up = with(s3.Settings()).bucket("b").upload("a", "id", s3.PutOptions())
+  for n in [0, 10_001] {
+    match up.part(n, "x".to_bytes()) {
+      ok(_p) -> panic("part {n}")
+      err(e) -> assert(e.message.contains("from 1 to 10000"))
+    }
+  }
+  match up.complete([]) {
+    ok(_s) -> panic("no parts")
+    err(e) -> assert(e.message.contains("at least one part"))
+  }
+}
+
+// A gzip file would be read unpacked: refused, rather than stored wrong.
+fn test_a_gzip_file_is_refused() -> ! {
+  let path = "{env.get("TMPDIR") ?? "/tmp"}/binx-s3-{time.now().unix_ms()}.gz"
+  fs.write_bytes(path, gzip.compress("Montreal".to_bytes()))?
+  let c = with(s3.Settings(endpoint: "http://127.0.0.1:23999"))
+  match c.bucket("b").put_file("a", path, s3.PutOptions()) {
+    ok(_s) -> panic("stored")
+    err(e) -> assert(e.message.contains("is a gzip file"))
+  }
+  fs.remove(path)?
+}
+
+fn test_parts_in_order() {
+  let sorted = s3.in_order([s3.Part(3, "c", 1, ""), s3.Part(1, "a", 1, ""), s3.Part(2, "b", 1, ""), s3.Part(1, "z", 1, "")])
+  var tags = ""
+  for p in sorted {
+    tags = tags + p.etag
+  }
+  assert_eq(tags, "zbc")
+}
+
+// ================================================================ small pieces
+
+fn test_metadata_in_any_language() {
+  assert_eq(s3.encode_word("Laval"), "Laval")
+  assert_eq(s3.encode_word("Montréal"), "=?UTF-8?B?TW9udHLDqWFs?=")
+  assert_eq(s3.decode_words("=?UTF-8?B?TW9udHLDqWFs?="), "Montréal")
+  // As AWS writes them, in Q.
+  assert_eq(s3.decode_words("=?UTF-8?Q?Montr=C3=A9al_Qu=C3=A9bec?="), "Montréal Québec")
+  assert_eq(s3.decode_words("to =?utf-8?b?TMOpdmlz?= =?UTF-8?Q?_now?= ok"), "to Lévis now ok")
+  // Not encoded words, or not ones that can be read.
+  for text in ["a =? b", "=?UTF-8?X?abc?=", "=?LATIN1?Q?abc?=", "=?UTF-8?B?*?=", "=?UTF-8?Q?=FF?="] {
+    assert_eq(s3.decode_words(text), text)
+  }
+}
+
+fn test_keys_in_lists() {
+  assert_eq(s3.decoded("a+b%2Bc%C3%A9%zz%4", true), "a b+cé%zz%4")
+  assert_eq(s3.decoded("a+b%2B", false), "a+b%2B")
+  assert_eq(s3.decoded("plain", true), "plain")
+}
+
+fn test_odd_input() {
+  assert_eq(s3.hex_number("fF"), 255)
+  assert_eq(s3.hex_number("0123456789abcdef"), -1)
+  assert_eq(s3.iso_ms("yesterday"), 0)
+  assert_eq(s3.iso_ms("2026-12-23T15:04:05.000Z"), 1_798_038_245_000)
+  assert_eq(s3.clean("a\r\nb"), "a  b")
+  assert_eq(s3.http_date(time.from_unix_ms(1_369_353_600_000)), "Fri, 24 May 2013 00:00:00 GMT")
+  assert_eq(s3.bytes_from(100, 50), "bytes=100-149")
+  assert_eq(s3.range_start({"content-range": "bytes 100-149/5000"}), 100)
+  assert_eq(s3.range_start({"content-range": "bytes */5000"}), 0)
+  assert_eq(s3.quoted("*"), "*")
+  assert_eq(s3.quoted("W/\"a\""), "W/\"a\"")
+}

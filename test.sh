@@ -22,6 +22,13 @@ if [ "${1:-}" = "--all" ]; then
   exit 0
 fi
 
+# A certificate for the TLS tests.
+if [ ! -f testdata/tls/cert.pem ]; then
+  mkdir -p testdata/tls
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost" -keyout testdata/tls/key.pem -out testdata/tls/cert.pem 2>/dev/null
+fi
+
 name=binx-s3-test
 docker rm -fv "$name" >/dev/null 2>&1 || true
 case "${S3_SERVER:-minio}" in

@@ -273,10 +273,7 @@ type Client {
       }
     }
     let w = self.dial(host, key) catch e {
-      if is_forbidden(e) {
-        return e
-      }
-      return Unavailable("s3: {a.what()}: {e.message}", {"retry": "yes"})
+      return no_connection(a, e)
     }
     self.over(w, a, head)
   }
@@ -322,16 +319,16 @@ type Client {
 
     if s.proxy == "" {
       if s.https {
-        return Wire(none, tls.connect_using(host, s.port, trust, ms)?, key, 0)
+        return Wire(Secure(tls.connect_using(host, s.port, trust, ms)?), key, 0)
       }
-      return Wire(net.connect_within(host, s.port, ms)?, none, key, 0)
+      return Wire(Plain(net.connect_within(host, s.port, ms)?), key, 0)
     }
 
     let via = http.parse_url(s.proxy)?
     let tcp = net.connect_within(via.host, via.port, ms) catch e {
       return Unavailable("the proxy: {e.message}")
     }
-    let plain = Wire(tcp, none, key, 0)
+    let plain = Wire(Plain(tcp), key, 0)
     if not s.https {
       return plain
     }
@@ -347,7 +344,7 @@ type Client {
       plain.close()
       return Unavailable("the proxy {via.host}:{via.port} refused the tunnel: HTTP {answer.code}")
     }
-    Wire(none, tls.upgrade_using(tcp, host, trust, deadline)?, key, 0)
+    Wire(Secure(tls.upgrade_using(tcp, host, trust, deadline)?), key, 0)
   }
 
   // The answer, its body read when it's wanted whole; or the failure it says.
@@ -1406,8 +1403,8 @@ type Upload {
         number += 1
         match g.trouble {
           some(e) -> failed = e
-          none -> if number > MAX_PARTS {
-            failed = invalid("s3: {self.key}: more than {MAX_PARTS} parts of {g.size} bytes: choose a bigger part_size")
+          none -> if number > g.most {
+            failed = invalid("s3: {self.key}: more than {g.most} parts of {g.size} bytes: choose a bigger part_size")
           }
         }
       } else {
@@ -1438,6 +1435,7 @@ private fn send_one(up: Upload, number: Int, data: Bytes, results: Channel[Part!
 type Gatherer {
   next: fn() -> Bytes?!
   size: Int
+  most: Int = MAX_PARTS
 
   // The part `step` gathered, whether it's the last one, and what kept it
   // from being gathered.
@@ -1698,10 +1696,15 @@ private fn is_unavailable(e: Error) -> Bool {
   }
 }
 
-private fn is_forbidden(e: Error) -> Bool {
+// Couldn't connect: worth trying again, unless binx.json's "strict_network"
+// is what refuses the server.
+private fn no_connection(a: Ask, e: Error) -> Error {
   match e.kind {
-    Forbidden -> true
-    _ -> false
+    Forbidden -> e
+    _ -> {
+      let r: ! = Unavailable("s3: {a.what()}: {e.message}", {"retry": "yes"})
+      made(r)
+    }
   }
 }
 
@@ -1713,43 +1716,38 @@ fn not_modified(e: Error) -> Bool {
 
 // ================================================================ the wire
 
-// A connection to the server, plain or TLS.
+enum Line {
+  Plain(tcp: net.Conn)
+  Secure(tls: tls.Conn)
+}
+
+// A connection to the server.
 type Wire {
-  plain: net.Conn?
-  secure: tls.Conn?
+  line: Line
 
   // Which kept connections it belongs with, and since when it's unused.
   key: String
   since: Int
 
   fn write(self, data: Bytes) -> Bool {
-    match self.secure {
-      some(c) -> c.write_bytes(data)
-      none -> match self.plain {
-        some(c) -> c.write_bytes(data)
-        none -> false
-      }
+    match self.line {
+      Plain(c) -> c.write_bytes(data)
+      Secure(c) -> c.write_bytes(data)
     }
   }
 
   // What came, none when the server closed; a failure after `ms`.
   fn read(self, ms: Int) -> Bytes?! {
-    match self.secure {
-      some(c) -> c.read_bytes_within(ms)
-      none -> match self.plain {
-        some(c) -> c.read_bytes_within(ms)
-        none -> none
-      }
+    match self.line {
+      Plain(c) -> c.read_bytes_within(ms)
+      Secure(c) -> c.read_bytes_within(ms)
     }
   }
 
   fn close(self) {
-    match self.secure {
-      some(c) -> c.close()
-      none -> match self.plain {
-        some(c) -> c.close()
-        none -> {}
-      }
+    match self.line {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
     }
   }
 
@@ -1792,14 +1790,14 @@ type Wire {
 private fn push(w: Wire, head: Bytes, body: Bytes, moved: Channel[Bool]) {
   var ok = w.write(head)
   var at = 0
-  while ok and at < body.len() {
+  while at < body.len() {
     let end = smallest(at + SEND_BLOCK, body.len())
-    ok = w.write(body.slice(at, end))
+    ok = ok and w.write(body.slice(at, end))
     moved.send(ok)
+    if not ok {
+      return
+    }
     at = end
-  }
-  if at == 0 {
-    moved.send(false)
   }
 }
 
@@ -1839,11 +1837,7 @@ private fn read_head(w: Wire, method: String, quiet: Int) -> Answer! {
       if data.len() > MAX_HEAD {
         return Invalid("the answer's head is larger than {MAX_HEAD} bytes")
       }
-      let left = deadline - time.now_ms()
-      if left <= 0 {
-        return Unavailable("no answer within {quiet} ms")
-      }
-      let more = w.read(left) catch _ {
+      let more = w.read(biggest(0, deadline - time.now_ms())) catch _ {
         return Unavailable("no answer within {quiet} ms")
       }
       match more {
@@ -1929,11 +1923,11 @@ type Body {
   left: Int = 0
 
   // What was read and not given yet: `buf` from `at`.
-  buf: Bytes = "".to_bytes()
+  buf: Bytes
   at: Int = 0
 
   // The longest silence, and when all of it must be here (0: whenever).
-  quiet: Int = 0
+  quiet: Int
   deadline: Int = 0
 
   piece: Bytes = "".to_bytes()
@@ -2068,11 +2062,10 @@ private fn collect(from: Body, most: Int, reusable: Bool) -> Bytes! {
   var body = from
   var parts: List[Bytes] = []
   var got = 0
-  if body.left > most {
-    body.trouble = invalid("the answer is larger than {most} bytes")
-  }
   while true {
-    if not body.stuck() {
+    if got + body.left > most {
+      body.trouble = invalid("the answer is larger than {most} bytes")
+    } else {
       body.next()
     }
     match body.trouble {
@@ -2087,9 +2080,6 @@ private fn collect(from: Body, most: Int, reusable: Bool) -> Bytes! {
     }
     got += body.piece.len()
     parts.push(body.piece)
-    if got > most {
-      body.trouble = invalid("the answer is larger than {most} bytes")
-    }
   }
   body.leave(reusable)
   join(parts)
@@ -2374,13 +2364,12 @@ private fn delete_list(keys: List[String], from: Int) -> String! {
 
 // A key in a list: encoded like a URL, spaces as +, when the server says so.
 private fn decoded(text: String, coded: Bool) -> String {
-  if coded { unescape(text, 37, 43) } else { text }
+  if coded { unescape(text, 37, 43).to_string() ?? text } else { text }
 }
 
 // `mark` and two hex digits back to a byte, and `space` to a space.
-private fn unescape(text: String, mark: Int, space: Int) -> String {
+private fn unescape(text: String, mark: Int, space: Int) -> Bytes {
   var out: List[Int] = []
-  var changed = false
   var i = 0
   while i < text.len() {
     let b = text.byte(i)
@@ -2388,19 +2377,14 @@ private fn unescape(text: String, mark: Int, space: Int) -> String {
       let n = hex_number(text.slice(i + 1, i + 3))
       if n >= 0 {
         out.push(n)
-        changed = true
         i += 3
         continue
       }
     }
-    changed = changed or b == space
     out.push(if b == space { 32 } else { b })
     i += 1
   }
-  if not changed {
-    return text
-  }
-  (Bytes.from_list(out) ?? nothing()).to_string() ?? text
+  Bytes.from_list(out) ?? nothing()
 }
 
 // -1 if it isn't a number in hexadecimal.
@@ -2465,7 +2449,7 @@ private fn decode_word(word: String) -> Bytes? {
   }
   match p[2].upper() {
     "B" -> base64.decode(p[3])
-    "Q" -> unescape(p[3], 61, 95).to_bytes()
+    "Q" -> unescape(p[3], 61, 95)
     _ -> none
   }
 }
