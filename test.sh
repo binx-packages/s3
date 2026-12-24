@@ -65,3 +65,8 @@ done
 
 # RustFS writes slowly: the test of 1,000 objects needs more than 10 seconds.
 binx test --timeout 60 --coverage --min 100 "$@"
+
+# The example runs too, against the same server.
+if [ $# -eq 0 ]; then
+  (cd examples && AWS_ENDPOINT_URL_S3=http://127.0.0.1:23900 AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=binxtest AWS_SECRET_ACCESS_KEY=binxtest-local binx run factures.bx)
+fi

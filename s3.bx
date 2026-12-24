@@ -1468,13 +1468,20 @@ type Gatherer {
       }
     }
 
+    // A file's blocks are parts already: nothing to join.
+    if self.blocks.len() == 2 and self.blocks[0].len() == self.size {
+      self.data = self.blocks[0]
+      self.blocks = [self.blocks[1]]
+      self.held -= self.size
+      return
+    }
+
     let all = join(self.blocks)
     if self.held <= self.size {
       self.data = all
       self.blocks = []
       self.held = 0
     } else {
-      self.last = false
       self.data = all.slice(0, self.size)
       self.blocks = [all.slice(self.size, all.len())]
       self.held -= self.size
@@ -1768,10 +1775,13 @@ type Wire {
     if body.len() <= SMALL_BODY {
       return self.write(head + body)
     }
+    // Block by block: what goes to another process is copied.
+    let blocks: Channel[Bytes] = channel()
     let moved: Channel[Bool] = channel()
-    let p = spawn push(self, head, body, moved)
+    let p = spawn push(self, blocks, moved)
+    blocks.send(head)
     var at = 0
-    while at < body.len() {
+    while true {
       match moved.receive_within(quiet) {
         Message(ok) -> if not ok {
           return false
@@ -1781,23 +1791,24 @@ type Wire {
           return Unavailable("the server stopped reading for {quiet} ms")
         }
       }
-      at += SEND_BLOCK
+      if at >= body.len() {
+        blocks.close()
+        return true
+      }
+      let end = smallest(at + SEND_BLOCK, body.len())
+      blocks.send(body.slice(at, end))
+      at = end
     }
-    true
   }
 }
 
-private fn push(w: Wire, head: Bytes, body: Bytes, moved: Channel[Bool]) {
-  var ok = w.write(head)
-  var at = 0
-  while at < body.len() {
-    let end = smallest(at + SEND_BLOCK, body.len())
-    ok = ok and w.write(body.slice(at, end))
+private fn push(w: Wire, blocks: Channel[Bytes], moved: Channel[Bool]) {
+  for b in blocks {
+    let ok = w.write(b)
     moved.send(ok)
     if not ok {
       return
     }
-    at = end
   }
 }
 
@@ -2325,11 +2336,11 @@ private fn read_page(data: Bytes) -> Page! {
   for e in root.elements() {
     match e.name.local {
       "Contents" -> {
-        let size = (e.value("Size") ?? "").to_int() ?? -1
-        if size < 0 {
+        let one = read_entry(e, coded)
+        if one.size < 0 {
           return Failed("the answer has an object without a size")
         }
-        page.objects.push(Entry(decoded(e.value("Key") ?? "", coded), size, unquoted(e.value("ETag") ?? ""), iso_ms(e.value("LastModified") ?? ""), e.value("StorageClass") ?? ""))
+        page.objects.push(one)
       }
       "CommonPrefixes" -> page.folders.push(decoded(e.value("Prefix") ?? "", coded))
       "NextContinuationToken" -> page.next = e.text()
@@ -2344,6 +2355,22 @@ private fn read_page(data: Bytes) -> Page! {
     page.next = ""
   }
   page
+}
+
+// One object of a list; its size is -1 when it has none.
+private fn read_entry(e: xml.Element, coded: Bool) -> Entry {
+  var out = Entry("", -1, "", 0, "")
+  for f in e.elements() {
+    match f.name.local {
+      "Key" -> out.key = decoded(f.own_text(), coded)
+      "Size" -> out.size = f.own_text().to_int() ?? -1
+      "ETag" -> out.etag = unquoted(f.own_text())
+      "LastModified" -> out.modified_ms = iso_ms(f.own_text())
+      "StorageClass" -> out.storage_class = f.own_text()
+      _ -> {}
+    }
+  }
+  out
 }
 
 private fn delete_list(keys: List[String], from: Int) -> String! {
@@ -2369,8 +2396,17 @@ private fn decoded(text: String, coded: Bool) -> String {
 
 // `mark` and two hex digits back to a byte, and `space` to a space.
 private fn unescape(text: String, mark: Int, space: Int) -> Bytes {
-  var out: List[Int] = []
+  // Most have nothing to put back.
   var i = 0
+  while i < text.len() and text.byte(i) != mark and text.byte(i) != space {
+    i += 1
+  }
+  if i == text.len() {
+    return text.to_bytes()
+  }
+
+  var out: List[Int] = []
+  i = 0
   while i < text.len() {
     let b = text.byte(i)
     if b == mark and i + 2 < text.len() {

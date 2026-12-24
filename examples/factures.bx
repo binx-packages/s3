@@ -1,0 +1,56 @@
+/*
+  factures.bx: the bills of a Montreal café, kept in S3.
+
+    AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000 AWS_REGION=us-east-1 \
+      AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... binx run factures.bx
+*/
+
+import fs
+import http
+import s3
+
+fn main() -> ! {
+  let c = s3.client()?
+  if not c.bucket_exists("cafe-factures")? {
+    c.create_bucket("cafe-factures")?
+  }
+  let bills = c.bucket("cafe-factures")
+
+  // Store one, with its type and something of your own.
+  bills.put_with("2026/117.txt", "Latte, croissant: 14.37 $".to_bytes(), s3.PutOptions(
+    content_type: "text/plain; charset=utf-8",
+    metadata: {"ville": "Montréal"},
+  ))?
+
+  // Read it back.
+  let bill = bills.get("2026/117.txt")?
+  print("{bill.body.to_string() ?? ""} ({bill.info.metadata["ville"] ?? ""})")
+
+  // What isn't there is NotFound.
+  let missing = bills.get("2026/118.txt") catch NotFound {
+    print("no bill 118")
+    bill
+  }
+  assert_eq(missing.info.key, "2026/117.txt")
+
+  // A whole folder.
+  for e in bills.list_all("2026/")? {
+    print("{e.key}: {e.size} bytes")
+  }
+
+  // A link for the customer: 15 minutes, saved as "facture.txt".
+  let link = bills.presign_get_with("2026/117.txt", 900, s3.GetOptions(answer_with: {"content-disposition": "attachment; filename=\"facture.txt\""}))?
+  print("the link gives {http.get(link)?.body.len()} bytes")
+
+  // Files of any size, in parts, and back.
+  fs.write("journal.txt", "one line per sale\n")?
+  bills.put_file("journal/2026.txt", "journal.txt", s3.PutOptions(content_type: "text/plain"))?
+  let info = bills.get_file("journal/2026.txt", "copy.txt", s3.GetOptions())?
+  print("{info.size} bytes in copy.txt")
+  fs.remove("journal.txt")?
+  fs.remove("copy.txt")?
+
+  // Clean up.
+  bills.delete_many(["2026/117.txt", "journal/2026.txt"])?
+  c.delete_bucket("cafe-factures")?
+}

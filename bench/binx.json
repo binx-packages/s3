@@ -1,0 +1,21 @@
+{
+  "name": "s3_bench",
+  "dependencies": {
+    "s3": "..",
+    "aws": "../../aws-s3"
+  },
+  "permissions": {
+    "s3": [
+      "network",
+      "files"
+    ],
+    "aws": [
+      "network",
+      "files",
+      "environment"
+    ],
+    "xml": [
+      "files"
+    ]
+  }
+}

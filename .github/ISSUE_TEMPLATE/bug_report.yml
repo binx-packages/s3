@@ -1,12 +1,12 @@
 name: 🐞 Bug report
-description: "Something the sqs package does wrong"
+description: "Something the s3 package does wrong"
 title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a problem with sqs (the Amazon SQS client). If it looks like a problem in BinX itself, report it in binx-lang/compiler instead.
+        Thanks for reporting a problem with s3 (the Amazon S3 client). If it looks like a problem in BinX itself, report it in binx-lang/compiler instead.
 
   - type: textarea
     id: happened
@@ -37,7 +37,7 @@ body:
   - type: input
     id: package
     attributes:
-      label: sqs version
+      label: s3 version
       description: The version in your binx.lock.
     validations:
       required: true

@@ -3,7 +3,7 @@
   bench/go/client does the same work with the AWS SDK for Go v2;
   bench/run.sh runs both.
 
-    client put | get | get16 | list | download FILE | upload FILE
+    client put | get | get16 | list | download FILE | upload FILE | upload-unsigned FILE
 */
 
 import aws
@@ -77,6 +77,14 @@ fn main() -> ! {
       }
       rate("MB", 5 * 256, t)
     }
-    _ -> print("client put | get | get16 | list | download FILE | upload FILE")
+    "upload-unsigned" -> {
+      let own = s3.Settings(endpoint: "http://127.0.0.1:23990", sign_bodies: false)
+      let u = s3.client_with(b.client.session, own)?.bucket("b")
+      for _ in 0..5 {
+        u.put_file("big", args[1], s3.PutOptions())?
+      }
+      rate("MB", 5 * 256, t)
+    }
+    _ -> print("client put | get | get16 | list | download FILE | upload FILE | upload-unsigned FILE")
   }
 }

@@ -1,14 +1,14 @@
-# Contributing to aws
+# Contributing to s3
 
-Thanks for helping! aws is the AWS foundation: credentials, regions, signing and calls, for BinX.
+Thanks for helping! s3 is the client for Amazon S3 and the servers like it (MinIO, RustFS...), for BinX.
 
 ## Reporting a problem or an idea
 
-Questions and open-ended ideas go to the [discussions board](https://github.com/orgs/binx-lang/discussions), shared by every BinX repository. For a bug or a concrete change, use the issue forms: they ask for what's needed to act on it (the smallest example, `binx --version`, your system). Search the issues first; it may already be there. A security problem goes to GitHub's private [Report a vulnerability](https://github.com/binx-packages/aws/security/advisories/new) form, never a public issue.
+Questions and open-ended ideas go to the [discussions board](https://github.com/orgs/binx-lang/discussions), shared by every BinX repository. For a bug or a concrete change, use the issue forms: they ask for what's needed to act on it (the smallest example, `binx --version`, your system). Search the issues first; it may already be there. A security problem goes to GitHub's private [Report a vulnerability](https://github.com/binx-packages/s3/security/advisories/new) form, never a public issue.
 
 ## Pull requests
 
-Every change comes with a test, and `./test.sh` passes (it runs the tests, with pretend AWS servers, at 100% coverage). Format with `binx fmt`, and say what changed in the README.
+Every change comes with a test, and `./test.sh` passes (it runs the tests, against MinIO in Docker and pretend servers, at 100% coverage). Format with `binx fmt`, and say what changed in the README.
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 
