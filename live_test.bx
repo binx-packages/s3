@@ -1,0 +1,515 @@
+/*
+  Every operation against a real S3 server, started by test.sh: MinIO by
+  default (S3_TEST_ENDPOINT says where). Each test has a bucket of its own.
+*/
+
+import aws
+import env
+import fs
+import http
+import s3
+import time
+
+// ================================================================ helpers
+
+fn session() -> aws.Session {
+  aws.session_with("us-east-1", aws.credentials("binxtest", "binxtest-local", ""))
+}
+
+fn settings() -> s3.Settings {
+  s3.Settings(endpoint: env.get("S3_TEST_ENDPOINT") ?? "http://127.0.0.1:23900")
+}
+
+fn local() -> s3.Client! {
+  s3.client_with(session(), settings())
+}
+
+// An empty bucket, new for this run.
+fn fresh(name: String) -> s3.Bucket! {
+  let c = local()?
+  let full = "{name}-{time.now().unix_ms()}"
+  c.create_bucket(full)?
+  c.bucket(full)
+}
+
+// Empties a bucket and deletes it.
+fn drop(b: s3.Bucket) -> ! {
+  var keys: List[String] = []
+  for e in b.list_all("")? {
+    keys.push(e.key)
+  }
+  assert_eq(b.delete_many(keys)?.len(), 0)
+  b.client.delete_bucket(b.name)?
+}
+
+// `n` bytes that differ from one place to the next.
+fn sample(n: Int) -> Bytes {
+  var line = "Montreal Laval Quebec Gatineau 0123456789 Sherbrooke Levis Rimouski\n"
+  while line.len() < n {
+    line = "{line}{line.len()}{line}"
+  }
+  line.to_bytes().slice(0, n)
+}
+
+fn code_of(e: Error) -> String {
+  e.fields["code"] ?? ""
+}
+
+fn scratch(name: String) -> String {
+  "{env.get("TMPDIR") ?? "/tmp"}/binx-s3-{time.now().unix_ms()}-{name}"
+}
+
+// ================================================================ objects
+
+fn test_put_get_head_delete() -> ! {
+  let b = fresh("basics")?
+  let key = "2026/été/facture 1+1 & 2%.txt"
+  let data = "Montréal, 14.37 $".to_bytes()
+
+  let s = b.put_with(key, data, s3.PutOptions(
+    content_type: "text/plain; charset=utf-8",
+    content_language: "fr-CA",
+    content_disposition: "attachment; filename=\"facture.txt\"",
+    cache_control: "max-age=60",
+    metadata: {"Ville": "Montréal", "note": "plain text"},
+  ))?
+  assert_eq(s.etag.len(), 32)
+
+  let o = b.get(key)?
+  assert(o.body == data)
+  assert_eq(o.info.size, data.len())
+  assert_eq(o.info.etag, s.etag)
+  assert_eq(o.info.content_type, "text/plain; charset=utf-8")
+  assert_eq(o.info.metadata["ville"] ?? "", "Montréal")
+  assert_eq(o.info.metadata["note"] ?? "", "plain text")
+
+  let h = b.head(key)?
+  assert_eq(h.size, data.len())
+  assert_eq(h.content_language, "fr-CA")
+  assert_eq(h.content_disposition, "attachment; filename=\"facture.txt\"")
+  assert_eq(h.cache_control, "max-age=60")
+  assert(time.now().unix_ms() - h.modified_ms < 120_000)
+
+  assert(b.exists(key)?)
+  b.delete(key)?
+  assert(not b.exists(key)?)
+
+  // Deleting what isn't there works too.
+  b.delete(key)?
+  let gone = b.get(key) catch NotFound {
+    s3.Object(h, "gone".to_bytes())
+  }
+  assert_eq(gone.body.to_string() ?? "", "gone")
+  drop(b)?
+}
+
+fn test_an_empty_object() -> ! {
+  let b = fresh("empty")?
+  b.put("nothing", "".to_bytes())?
+  assert_eq(b.get("nothing")?.body.len(), 0)
+  assert_eq(b.head("nothing")?.content_type, "application/octet-stream")
+  drop(b)?
+}
+
+fn test_every_kind_of_key() -> ! {
+  let b = fresh("keys")?
+  let keys = ["a", "a b", "a+b", "a%20b", "a?b=c&d", "a#b", "a'b\"c", "<x>&amp;", "é/ü/日本", "~tilde", "a:b,c;d=e@f!$*()", "...", "x/.hidden"]
+  for k in keys {
+    b.put(k, k.to_bytes())?
+  }
+  for k in keys {
+    assert_eq(b.get(k)?.body.to_string() ?? "", k)
+  }
+
+  let found = b.list_all("")?
+  assert_eq(found.len(), keys.len())
+  for k in keys {
+    var seen = false
+    for e in found {
+      seen = seen or e.key == k
+    }
+    assert(seen)
+  }
+  drop(b)?
+}
+
+fn test_ranges() -> ! {
+  let b = fresh("ranges")?
+  b.put("letters", "abcdefghijklmnopqrstuvwxyz".to_bytes())?
+
+  let first = b.get_with("letters", s3.GetOptions(range: s3.bytes_from(2, 3)))?
+  assert_eq(first.body.to_string() ?? "", "cde")
+  assert_eq(first.info.size, 26)
+
+  let end = b.get_with("letters", s3.GetOptions(range: s3.last_bytes(4)))?
+  assert_eq(end.body.to_string() ?? "", "wxyz")
+
+  let past = b.get_with("letters", s3.GetOptions(range: s3.bytes_from(100, 5))) catch Invalid {
+    end
+  }
+  assert_eq(past.body.to_string() ?? "", "wxyz")
+  drop(b)?
+}
+
+fn test_conditions() -> ! {
+  let b = fresh("conditions")?
+  let one = b.put_with("stock", "1".to_bytes(), s3.PutOptions(if_none_match: "*"))?
+
+  // Only if it isn't there yet.
+  match b.put_with("stock", "2".to_bytes(), s3.PutOptions(if_none_match: "*")) {
+    ok(_s) -> panic("stored twice")
+    err(e) -> assert_eq(code_of(e), "PreconditionFailed")
+  }
+
+  // Only if nobody changed it meanwhile.
+  let two = b.put_with("stock", "2".to_bytes(), s3.PutOptions(if_match: one.etag))?
+  let late = b.put_with("stock", "3".to_bytes(), s3.PutOptions(if_match: one.etag)) catch Conflict {
+    two
+  }
+  assert_eq(late.etag, two.etag)
+
+  // Downloads.
+  match b.get_with("stock", s3.GetOptions(if_none_match: two.etag)) {
+    ok(_o) -> panic("it hasn't changed")
+    err(e) -> assert(s3.not_modified(e))
+  }
+  match b.head_with("stock", s3.GetOptions(if_match: one.etag)) {
+    ok(_o) -> panic("another ETag")
+    err(e) -> assert_eq(code_of(e), "PreconditionFailed")
+  }
+  let tomorrow = s3.http_date(time.from_unix_ms(time.now().unix_ms() + 3_600_000))
+  let yesterday = s3.http_date(time.from_unix_ms(time.now().unix_ms() - 86_400_000))
+  assert_eq(b.get_with("stock", s3.GetOptions(if_modified_since: yesterday))?.body.to_string() ?? "", "2")
+  assert_eq(b.get_with("stock", s3.GetOptions(if_unmodified_since: tomorrow))?.body.to_string() ?? "", "2")
+  drop(b)?
+}
+
+fn test_checksums() -> ! {
+  let b = fresh("checksums")?
+  let s = b.put_with("a", "abc".to_bytes(), s3.PutOptions(checksum: true))?
+  assert_eq(s.checksum_sha256, "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=")
+  assert_eq(b.head("a")?.checksum_sha256, s.checksum_sha256)
+  assert_eq(b.get("a")?.info.checksum_sha256, s.checksum_sha256)
+  drop(b)?
+}
+
+// Something gzipped comes back as it was stored: BinX's own HTTP client
+// would unpack it.
+fn test_a_gzipped_object_stays_gzipped() -> ! {
+  let b = fresh("gzipped")?
+  let packed = Bytes.from_list([31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3]) ?? "".to_bytes()
+  b.put_with("a.json", packed, s3.PutOptions(content_encoding: "gzip", content_type: "application/json"))?
+  let o = b.get("a.json")?
+  assert(o.body == packed)
+  assert_eq(o.info.content_encoding, "gzip")
+  drop(b)?
+}
+
+fn test_unsigned_bodies() -> ! {
+  let b = fresh("unsigned")?
+  var own = settings()
+  own.sign_bodies = false
+  let u = s3.client_with(session(), own)?.bucket(b.name)
+  u.put("a", "not signed".to_bytes())?
+  assert_eq(b.get("a")?.body.to_string() ?? "", "not signed")
+  drop(b)?
+}
+
+// ================================================================ copies
+
+fn test_copies() -> ! {
+  let b = fresh("copies")?
+  let other = fresh("copies-to")?
+  let s = b.put_with("a é", "one".to_bytes(), s3.PutOptions(content_type: "text/plain", metadata: {"city": "Laval"}))?
+
+  let c = b.copy("a é", "b")?
+  assert_eq(c.etag, s.etag)
+  assert_eq(b.head("b")?.metadata["city"] ?? "", "Laval")
+
+  other.copy_with("a é", "c", s3.CopyOptions(
+    from_bucket: b.name,
+    if_match: s.etag,
+    replace: s3.PutOptions(content_type: "text/html", metadata: {"city": "Lévis"}, checksum: true),
+  ))?
+  let h = other.head("c")?
+  assert_eq(h.content_type, "text/html")
+  assert_eq(h.metadata["city"] ?? "", "Lévis")
+
+  match b.copy_with("a é", "d", s3.CopyOptions(if_match: "0123")) {
+    ok(_s) -> panic("another ETag")
+    err(e) -> assert_eq(code_of(e), "PreconditionFailed")
+  }
+  let none_there = b.copy("missing", "d") catch NotFound { s }
+  assert_eq(none_there.etag, s.etag)
+  drop(b)?
+  drop(other)?
+}
+
+// ================================================================ lists
+
+fn test_pages_and_folders() -> ! {
+  let b = fresh("lists")?
+  for i in 0..7 {
+    b.put("2026/{i}.txt", "{i}".to_bytes())?
+  }
+  b.put("2025/déc 1.txt", "x".to_bytes())?
+  b.put("root.txt", "x".to_bytes())?
+
+  // Three at a time.
+  var token = ""
+  var sizes: List[String] = []
+  var last = ""
+  while true {
+    let p = b.list(s3.ListOptions(prefix: "2026/", limit: 3, token: token))?
+    sizes.push("{p.objects.len()}")
+    for e in p.objects {
+      last = e.key
+    }
+    token = p.next
+    if token == "" {
+      break
+    }
+  }
+  assert_eq(sizes.join(" "), "3 3 1")
+  assert_eq(last, "2026/6.txt")
+
+  let top = b.list(s3.ListOptions(delimiter: "/"))?
+  assert_eq(top.folders.join(" "), "2025/ 2026/")
+  assert_eq(top.objects.len(), 1)
+  assert_eq(top.objects[0].key, "root.txt")
+  assert_eq(top.objects[0].size, 1)
+  assert(top.objects[0].modified_ms > 1_700_000_000_000)
+
+  let after = b.list(s3.ListOptions(start_after: "2026/5.txt"))?
+  assert_eq(after.objects.len(), 2)
+  assert_eq(b.list_all("2025/")?[0].key, "2025/déc 1.txt")
+  assert_eq(b.list_all("nowhere")?.len(), 0)
+  drop(b)?
+}
+
+fn test_more_than_a_thousand() -> ! {
+  let b = fresh("thousand")?
+  let done: Channel[Bool] = channel()
+  for w in 0..8 {
+    spawn put_some(b, w, done)
+  }
+  for _ in 0..8 {
+    assert(done.receive() ?? false)
+  }
+  let all = b.list_all("")?
+  assert_eq(all.len(), 1040)
+  assert_eq(all[0].key, "k-1000")
+  // Two DeleteObjects requests.
+  drop(b)?
+}
+
+fn put_some(b: s3.Bucket, w: Int, done: Channel[Bool]) {
+  for i in 0..130 {
+    b.put("k-{1000 + w * 130 + i}", "x".to_bytes()) catch _ {
+      done.send(false)
+      return
+    }
+  }
+  done.send(true)
+}
+
+// ================================================================ presigned links
+
+fn test_presigned_links() -> ! {
+  let b = fresh("links")?
+
+  // Upload with one, without credentials.
+  let up = b.presign_put("à signer.txt", 60)?
+  assert_eq(http.with_body("signed", "text/plain").send("PUT", up)?.code, 200)
+
+  let strict = b.presign_put_with("typed", 60, s3.PutOptions(content_type: "image/png", metadata: {"city": "Gatineau"}))?
+  assert(http.with_body("x", "text/plain").send("PUT", strict.url)?.code >= 400)
+  assert_eq(http.with_headers(strict.headers).with_bytes("x".to_bytes(), "image/png").send("PUT", strict.url)?.code, 200)
+  assert_eq(b.head("typed")?.metadata["city"] ?? "", "Gatineau")
+
+  // Download with one.
+  let down = http.get(b.presign_get("à signer.txt", 60)?)?
+  assert_eq(down.body, "signed")
+  let named = http.get(b.presign_get_with("à signer.txt", 60, s3.GetOptions(answer_with: {"Content-Disposition": "attachment; filename=\"a b.txt\""}))?)?
+  assert_eq(named.header_of("content-disposition") ?? "", "attachment; filename=\"a b.txt\"")
+
+  // Another method, and a link that's over.
+  assert_eq(http.delete(b.presign("DELETE", "typed", 60, "", {})?)?.code, 204)
+  let short = b.presign_get("à signer.txt", 1)?
+  time.sleep(2100)
+  assert_eq(http.get(short)?.code, 403)
+  drop(b)?
+}
+
+// ================================================================ multipart and files
+
+fn test_an_upload_in_parts() -> ! {
+  let b = fresh("parts")?
+  let big = sample(5 * 1024 * 1024)
+  let up = b.start_upload("big é", s3.PutOptions(content_type: "text/csv", metadata: {"city": "Québec"}, checksum: true))?
+
+  // In any order, one of them twice.
+  let two = up.part(2, "the end".to_bytes())?
+  up.part(1, "too small, replaced".to_bytes())?
+  let one = up.part(1, big)?
+
+  let sent = up.parts()?
+  assert_eq(sent.len(), 2)
+  assert_eq(sent[0].size, big.len())
+  assert_eq(sent[1].etag, two.etag)
+
+  let s = up.complete([two, one])?
+  assert(s.etag.ends_with("-2"))
+  let o = b.get("big é")?
+  assert_eq(o.body.len(), big.len() + 7)
+  assert_eq(o.body.slice(big.len(), o.body.len()).to_string() ?? "", "the end")
+  assert_eq(o.info.content_type, "text/csv")
+  assert_eq(o.info.metadata["city"] ?? "", "Québec")
+  drop(b)?
+}
+
+fn test_abort_and_links_for_parts() -> ! {
+  let b = fresh("abort")?
+  let up = b.start_upload("half", s3.PutOptions())?
+  let r = http.with_bytes("a part".to_bytes(), "").send("PUT", up.presign_part(1, 60)?)?
+  assert_eq(r.code, 200)
+
+  // Found again by its id, as another program would.
+  let same = b.upload("half", up.id, s3.PutOptions())
+  let parts = same.parts()?
+  assert_eq(parts.len(), 1)
+  assert_eq("\"{parts[0].etag}\"", r.header_of("etag") ?? "")
+
+  let found = b.uploads("half")?
+  assert_eq(found.len(), 1)
+  assert_eq(found[0].id, up.id)
+  assert_eq(found[0].key, "half")
+  assert(found[0].started_ms > 0)
+
+  up.abort()?
+  assert_eq(b.uploads("half")?.len(), 0)
+  let gone = up.parts() catch NotFound { [] }
+  assert_eq(gone.len(), 0)
+  assert(not b.exists("half")?)
+  drop(b)?
+}
+
+fn test_parts_copied_from_objects() -> ! {
+  let b = fresh("part-copies")?
+  let big = sample(6 * 1024 * 1024)
+  b.put("from", big)?
+  let up = b.start_upload("to", s3.PutOptions())?
+  let one = up.copy_part(1, "from", "", "")?
+  let two = up.copy_part(2, "from", b.name, s3.bytes_from(10, 20))?
+  up.complete([one, two])?
+  let end = b.get_with("to", s3.GetOptions(range: s3.last_bytes(20)))?
+  assert(end.body == big.slice(10, 30))
+  assert_eq(end.info.size, big.len() + 20)
+  drop(b)?
+}
+
+fn test_files() -> ! {
+  let b = fresh("files")?
+  let from = scratch("from")
+  let to = scratch("to")
+
+  // Small: one request. Big: three parts.
+  for size in [0, 1000, 5 * 1024 * 1024, 12 * 1024 * 1024 + 7] {
+    let data = sample(size)
+    fs.write_bytes(from, data)?
+    var own = settings()
+    own.part_size = 5 * 1024 * 1024
+    let c = s3.client_with(session(), own)?.bucket(b.name)
+    let s = c.put_file("file", from, s3.PutOptions(content_type: "text/plain", checksum: true))?
+    assert_eq(s.etag.contains("-"), size > 5 * 1024 * 1024)
+
+    let i = c.get_file("file", to, s3.GetOptions())?
+    assert_eq(i.size, size)
+    assert_eq(i.content_type, "text/plain")
+    assert_eq(fs.size(to)?, size)
+    assert(fs.read_bytes(to)? == data)
+  }
+  fs.remove(from)?
+  fs.remove(to)?
+  drop(b)?
+}
+
+fn test_a_stream_of_unknown_size() -> ! {
+  let b = fresh("streams")?
+  let blocks: Channel[Bytes] = channel(4)
+  spawn make_blocks(blocks)
+  let s = b.put_from("log", fn() -> Bytes?! { blocks.receive() }, s3.PutOptions())?
+  assert(s.etag.ends_with("-2"))
+
+  // And back, counted as it comes.
+  let sizes: Channel[Int] = channel()
+  b.get_to("log", fn(piece: Bytes) -> ! { sizes.send(piece.len()) }, s3.GetOptions())?
+  sizes.close()
+  var total = 0
+  for n in sizes {
+    total += n
+  }
+  assert_eq(total, 11 * 900_000)
+  drop(b)?
+}
+
+fn make_blocks(to: Channel[Bytes]) {
+  let block = sample(900_000)
+  for _ in 0..11 {
+    to.send(block)
+  }
+  to.close()
+}
+
+// ================================================================ buckets
+
+fn test_buckets() -> ! {
+  let c = local()?
+  let name = "buckets-{time.now().unix_ms()}"
+  assert(not c.bucket_exists(name)?)
+  c.create_bucket(name)?
+  assert(c.bucket_exists(name)?)
+
+  var found = false
+  for b in c.buckets()? {
+    if b.name == name {
+      found = true
+      assert(b.created_ms > 1_700_000_000_000)
+    }
+  }
+  assert(found)
+
+  // Not empty yet.
+  c.bucket(name).put("a", "a".to_bytes())?
+  let refused = match c.delete_bucket(name) {
+    ok -> ""
+    err(e) -> code_of(e)
+  }
+  assert_eq(refused, "BucketNotEmpty")
+  drop(c.bucket(name))?
+
+  let nowhere = c.bucket(name).list_all("") catch NotFound { [] }
+  assert_eq(nowhere.len(), 0)
+}
+
+fn test_versions() -> ! {
+  let b = fresh("versions")?
+  let on = "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>Enabled</Status></VersioningConfiguration>"
+  b.client.ask(s3.Ask(op: "PutBucketVersioning", method: "PUT", bucket: b.name, query: "versioning=", body: on.to_bytes()))?
+
+  let one = b.put("doc", "one".to_bytes())?
+  let two = b.put("doc", "two".to_bytes())?
+  assert(one.version_id != "" and one.version_id != two.version_id)
+  assert_eq(b.get_with("doc", s3.GetOptions(version_id: one.version_id))?.body.to_string() ?? "", "one")
+  b.copy_with("doc", "old", s3.CopyOptions(from_version: one.version_id))?
+  assert_eq(b.get("old")?.body.to_string() ?? "", "one")
+
+  b.delete_version("doc", two.version_id)?
+  assert_eq(b.get("doc")?.body.to_string() ?? "", "one")
+}
+
+fn test_wrong_credentials() -> ! {
+  let c = s3.client_with(aws.session_with("us-east-1", aws.credentials("binxtest", "wrong", "")), settings())?
+  let r = c.buckets() catch Unauthorized { [] }
+  assert_eq(r.len(), 0)
+}

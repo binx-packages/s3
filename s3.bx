@@ -1,0 +1,2471 @@
+/*
+  s3: Amazon S3 and the servers that speak its language (MinIO, RustFS,
+  Cloudflare R2, Ceph...), written in BinX.
+
+    import s3
+
+    fn main() -> ! {
+      let files = s3.client()?.bucket("factures")   // credentials and region as the AWS SDKs find them
+
+      files.put("2026/117.txt", "Montreal, 14.37 $".to_bytes())?
+      let bill = files.get("2026/117.txt")?
+      print("{bill.info.size} bytes")
+
+      print(files.presign_get("2026/117.txt", 900)?)   // a link for 15 minutes
+    }
+
+  Files of any size go up and down without being held in memory: see
+  `put_file`, `put_from`, `get_file` and `get_to`.
+
+  The file reads top to bottom:
+
+    settings and clients     where the server is, and how to talk to it
+    uploading                put, and what goes with an object
+    downloading              get, ranges, conditions, to a file or a function
+    other operations         head, delete, copy, delete many
+    listing                  page by page, or all
+    presigned links          one request, for whoever has the link
+    multipart                big objects in parts, sent side by side
+    buckets                  create, delete, list
+    calling                  signing, retries, failures
+    the wire                 HTTP over TCP or TLS, kept connections
+    small pieces             XML, dates, encoded words
+*/
+
+import aws
+import base64
+import crypto
+import fs
+import http
+import net
+import process
+import time
+import tls
+import xml
+
+// ================================================================ settings and clients
+
+// How a bucket's address is written.
+enum Address {
+  // AWS: the bucket is in the host's name. Any other server: in the path.
+  Auto
+
+  // https://s3.example.com/bucket/key: what MinIO and most others expect.
+  PathStyle
+
+  // https://bucket.s3.example.com/key: what AWS expects.
+  HostStyle
+}
+
+/*
+  A client's settings. The time limit and the number of attempts are the
+  session's: `session.with_timeout(ms)` (how long the server may stay
+  silent, 30 seconds by default) and `session.with_attempts(n)` (3).
+*/
+type Settings {
+  // The server's address, like "http://127.0.0.1:9000"; "" finds it as the
+  // SDKs do (AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL, the profile), else AWS.
+  endpoint: String = ""
+  address: Address = Auto
+
+  // Milliseconds to connect, TLS included.
+  connect_ms: Int = 10_000
+
+  // Milliseconds for one whole download, however well it goes; 0: no limit
+  // but the silence allowed by the session.
+  total_ms: Int = 0
+
+  // The most bytes `get` holds in memory (`get_to` and `get_file` hold none).
+  max_size: Int = 67_108_864
+
+  // Uploads of files and streams go in parts of this size, at least 5 MB
+  // (an S3 rule), this many at a time. Memory: about one times the other.
+  part_size: Int = 8_388_608
+  parallel: Int = 4
+
+  // Sign each body's SHA-256. false saves that work where TLS already
+  // protects the body.
+  sign_bodies: Bool = true
+
+  // The certificate authorities to trust (a PEM file); "" for the system's.
+  ca_file: String = ""
+
+  // The most entries `list_all`, `uploads` and `parts` gather.
+  max_list: Int = 1_000_000
+}
+
+// Where the server is, worked out once.
+type Server {
+  https: Bool
+  host: String
+  port: Int
+
+  // The host as a header says it: with its port, unless it's the usual one.
+  shown: String
+
+  // A path before the bucket's ("" for nearly all servers).
+  prefix: String
+  aws: Bool
+
+  // HTTP_PROXY or HTTPS_PROXY for this server, or "".
+  proxy: String
+}
+
+/*
+  Talks to one S3 server. Copies are cheap, and every process can use the
+  same one: they share the connections kept open.
+*/
+type Client {
+  session: aws.Session
+  settings: Settings
+  server: Server
+
+  // A bucket of this server. Nothing is sent, so it may not exist.
+  fn bucket(self, name: String) -> Bucket {
+    Bucket(self, name)
+  }
+
+  // Creates a bucket, in the session's region. Conflict when it exists.
+  fn create_bucket(self, name: String) -> ! {
+    var body = ""
+    let region = self.session.region
+    // us-east-1 is what no region means, and S3 refuses its name here.
+    if region != "us-east-1" {
+      body = "<CreateBucketConfiguration xmlns=\"{NAMESPACE}\"><LocationConstraint>{xml.escape(region)}</LocationConstraint></CreateBucketConfiguration>"
+    }
+    self.ask(Ask(op: "CreateBucket", method: "PUT", bucket: check_bucket(name)?, body: body.to_bytes(), again: false))?
+  }
+
+  // Deletes a bucket, which must be empty (Conflict otherwise).
+  fn delete_bucket(self, name: String) -> ! {
+    self.ask(Ask(op: "DeleteBucket", method: "DELETE", bucket: check_bucket(name)?))?
+  }
+
+  // Whether a bucket exists. Forbidden when it's someone else's.
+  fn bucket_exists(self, name: String) -> Bool! {
+    self.ask(Ask(op: "HeadBucket", method: "HEAD", bucket: check_bucket(name)?)) catch NotFound {
+      return false
+    }
+    true
+  }
+
+  // Every bucket of the account.
+  fn buckets(self) -> List[BucketInfo]! {
+    let root = self.ask_xml(Ask(op: "ListBuckets", method: "GET"), "ListAllMyBucketsResult")?
+    var out: List[BucketInfo] = []
+    for b in root.find_all("Buckets/Bucket") {
+      out.push(BucketInfo(b.value("Name") ?? "", iso_ms(b.value("CreationDate") ?? "")))
+    }
+    out
+  }
+
+  // ---------------------------------------------------------------- calls (see "calling")
+
+  // Asks, and reads the whole answer (it's small: XML, or nothing).
+  fn ask(self, a: Ask) -> Answer! {
+    var whole = a
+    whole.whole = MAX_XML
+    self.call(whole)
+  }
+
+  // Asks for XML whose root is `root`.
+  fn ask_xml(self, a: Ask, root: String) -> xml.Element! {
+    let answer = self.ask(a)?
+    let e = read_xml(answer.data) catch e {
+      return Failed("s3: {a.what()}: the answer isn't XML: {e.message}")
+    }
+    if e.name.local != root {
+      return Failed("s3: {a.what()}: the answer is <{e.name.local}>, not <{root}>")
+    }
+    e
+  }
+
+  /*
+    Makes the request, and again when that's safe and may help: after
+    throttling, a server error, or no answer (see `Ask.again`).
+  */
+  fn call(self, a: Ask) -> Answer! {
+    let token = self.trace_start(a)
+    var attempt = 1
+    var skew_ms = 0
+    while true {
+      match self.once(a, skew_ms) {
+        ok(answer) -> {
+          self.trace_end(token, attempt, none)
+          return answer
+        }
+        err(e) -> {
+          // This computer's clock is off: S3 refuses signatures more than 15
+          // minutes from its own time. Signed again with the time its
+          // answer gives, at once, once per call.
+          let server = aws.server_time(e.fields["server_date"] ?? "")
+          if skew_ms == 0 and server > 0 and (e.fields["status"] ?? "") == "403" {
+            let off = server - wall_ms()
+            if off > 240_000 or off < -240_000 {
+              skew_ms = off
+              continue
+            }
+          }
+          if attempt >= self.session.attempts or not e.fields.has("retry") {
+            self.trace_end(token, attempt, e)
+            return e
+          }
+          time.sleep(aws.backoff(attempt))
+          attempt += 1
+        }
+      }
+    }
+  }
+
+  // One attempt.
+  private fn once(self, a: Ask, skew_ms: Int) -> Answer! {
+    let creds = self.session.credentials()?
+    let place = self.place(a.bucket, a.key)?
+    let hash = if a.body.len() == 0 {
+      EMPTY_SHA256
+    } else if self.settings.sign_bodies {
+      crypto.sha256(a.body).hex()
+    } else {
+      aws.UNSIGNED_PAYLOAD
+    }
+
+    let query = if a.query == "" { "" } else { "?{a.query}" }
+    let url = "{place.url}{query}"
+    let headers = aws.sign_s3(a.method, url, a.headers, hash, self.session.region, creds, time.from_unix_ms(wall_ms() + skew_ms))
+
+    let absolute = self.server.proxy != "" and not self.server.https
+    var head = "{a.method} {if absolute { url } else { place.path + query }} HTTP/1.1\r\n"
+    for name in headers.keys() {
+      let value = headers[name] ?? ""
+      if has_control(value) or not is_token(name) {
+        return Invalid("s3: {a.what()}: the header {clean(name)} can't have line breaks or other control characters", {"header": clean(name)})
+      }
+      head = head + "{name}: {value}\r\n"
+    }
+    head = head + "user-agent: binx-s3\r\naccept-encoding: identity\r\n"
+    if a.body.len() > 0 or a.method == "PUT" or a.method == "POST" {
+      head = head + "content-length: {a.body.len()}\r\n"
+    }
+
+    let answer = self.exchange(a, place.host, (head + "\r\n").to_bytes())?
+    self.judge(a, answer)
+  }
+
+  /*
+    Sends a request and reads the head of its answer. A connection kept
+    from before may have been closed by the server at that very moment: a
+    request that's safe to repeat goes again at once on a new one, and
+    one that isn't always gets a new one.
+  */
+  private fn exchange(self, a: Ask, host: String, head: Bytes) -> Answer! {
+    let key = "binx.s3.idle:{self.server.https}|{host}|{self.server.port}|{self.server.proxy}|{self.settings.ca_file}"
+    if a.again {
+      match take_idle(key) {
+        some(w) -> {
+          match self.over(w, a, head) {
+            ok(answer) -> return answer
+            err(e) -> if not e.fields.has("stale") {
+              return e
+            }
+          }
+        }
+        none -> {}
+      }
+    }
+    let w = self.dial(host, key) catch e {
+      if is_forbidden(e) {
+        return e
+      }
+      return Unavailable("s3: {a.what()}: {e.message}", {"retry": "yes"})
+    }
+    self.over(w, a, head)
+  }
+
+  private fn over(self, w: Wire, a: Ask, head: Bytes) -> Answer! {
+    let quiet = self.session.timeout_ms
+    // When there was no answer: may it go again?
+    var fields: Map[String, String] = {}
+    if a.again {
+      fields["retry"] = "yes"
+    } else {
+      fields["maybe_done"] = "yes"
+    }
+
+    let sent = w.send_all(head, a.body, quiet) catch e {
+      w.close()
+      return Unavailable("s3: {a.what()}: {e.message}", fields)
+    }
+    // Not all sent: the server may have answered already (a refusal) and
+    // closed, so its answer is looked for all the same.
+    match read_head(w, a.method, quiet) {
+      ok(answer) -> {
+        var out = answer
+        out.reusable = out.reusable and sent
+        out
+      }
+      err(e) -> {
+        w.close()
+        if e.fields.has("closed") {
+          fields["stale"] = "yes"
+        }
+        return Unavailable("s3: {a.what()}: {e.message}", fields)
+      }
+    }
+  }
+
+  // A new connection, through the proxy when there's one.
+  private fn dial(self, host: String, key: String) -> Wire! {
+    let s = self.server
+    let ms = self.settings.connect_ms
+    let deadline = time.now_ms() + ms
+    let trust = tls.Client(self.settings.ca_file, "", "", [])
+
+    if s.proxy == "" {
+      if s.https {
+        return Wire(none, tls.connect_using(host, s.port, trust, ms)?, key, 0)
+      }
+      return Wire(net.connect_within(host, s.port, ms)?, none, key, 0)
+    }
+
+    let via = http.parse_url(s.proxy)?
+    let tcp = net.connect_within(via.host, via.port, ms) catch e {
+      return Unavailable("the proxy: {e.message}")
+    }
+    let plain = Wire(tcp, none, key, 0)
+    if not s.https {
+      return plain
+    }
+
+    // HTTPS: a tunnel through the proxy, then TLS with the server itself.
+    let hello = "CONNECT {host}:{s.port} HTTP/1.1\r\nhost: {host}:{s.port}\r\n\r\n".to_bytes()
+    plain.send_all(hello, nothing(), ms) catch _ {}
+    let answer = read_head(plain, "CONNECT", ms) catch e {
+      plain.close()
+      return Unavailable("the proxy {via.host}:{via.port}: {e.message}")
+    }
+    if answer.code != 200 {
+      plain.close()
+      return Unavailable("the proxy {via.host}:{via.port} refused the tunnel: HTTP {answer.code}")
+    }
+    Wire(none, tls.upgrade_using(tcp, host, trust, deadline)?, key, 0)
+  }
+
+  // The answer, its body read when it's wanted whole; or the failure it says.
+  private fn judge(self, a: Ask, answer: Answer) -> Answer! {
+    var out = answer
+    let good = answer.code >= 200 and answer.code < 300
+    if good and a.whole < 0 {
+      return out
+    }
+
+    // A small answer has the session's time limit for all of it, so one that
+    // comes a byte at a time can't last for ever.
+    var body = answer.body
+    body.deadline = time.now_ms() + self.session.timeout_ms
+    let most = if good { a.whole } else { MAX_XML }
+    out.data = collect(body, most, out.reusable) catch e {
+      if not good {
+        // The status says enough.
+        return s3_failure(a, out)
+      }
+      if is_unavailable(e) {
+        return Unavailable("s3: {a.what()}: {e.message}", if a.again { {"retry": "yes"} } else { {"maybe_done": "yes"} })
+      }
+      return e
+    }
+    // Copying and completing answer 200 first, then work: a failure met on
+    // the way comes in the body.
+    if not good or (a.late and says_error(out.data)) {
+      return s3_failure(a, out)
+    }
+    out
+  }
+
+  // A bucket's or an object's address.
+  fn place(self, bucket: String, key: String) -> Place! {
+    let s = self.server
+    var host = s.host
+    var shown = s.shown
+    var path = s.prefix
+    if bucket != "" {
+      let in_host = match self.settings.address {
+        PathStyle -> false
+        HostStyle -> true
+        // A dot in the name would break the certificate's wildcard.
+        Auto -> s.aws and is_dns_name(bucket) and not (s.https and bucket.contains("."))
+      }
+      if in_host {
+        if not is_dns_name(bucket) {
+          return Invalid("s3: the bucket {bucket} can't be part of a host name: use PathStyle", {"bucket": bucket})
+        }
+        host = "{bucket}.{host}"
+        shown = "{bucket}.{shown}"
+      } else {
+        path = "{path}/{bucket}"
+      }
+    }
+    path = "{path}/{encode_key(key)}"
+    Place(host, path, "{if s.https { "https" } else { "http" }}://{shown}{path}")
+  }
+
+  // ---------------------------------------------------------------- tracing
+
+  // OpenTelemetry's attributes, as the aws package's calls report them.
+  private fn trace_start(self, a: Ask) -> String {
+    match self.session.tracer {
+      none -> ""
+      some(t) -> {
+        let start = t.start
+        var attrs = ["rpc.system", "aws-api", "rpc.service", "s3", "rpc.method", a.op, "cloud.region", self.session.region, "server.address", self.server.shown]
+        if a.bucket != "" {
+          attrs.push("aws.s3.bucket")
+          attrs.push(a.bucket)
+        }
+        if a.key != "" {
+          attrs.push("aws.s3.key")
+          attrs.push(a.key)
+        }
+        start(attrs)
+      }
+    }
+  }
+
+  private fn trace_end(self, token: String, attempts: Int, failure: Error?) {
+    match self.session.tracer {
+      none -> {}
+      some(t) -> {
+        let end = t.end
+        var attrs: List[String] = []
+        if attempts > 1 {
+          attrs.push("aws.attempts")
+          attrs.push("{attempts}")
+        }
+        match failure {
+          none -> {}
+          some(e) -> {
+            for pair in [["error.type", e.fields["code"] ?? "Unavailable"], ["error.message", e.message], ["aws.request_id", e.fields["request_id"] ?? ""], ["http.response.status_code", e.fields["status"] ?? ""]] {
+              if pair[1] != "" {
+                attrs.push(pair[0])
+                attrs.push(pair[1])
+              }
+            }
+          }
+        }
+        end(token, attrs)
+      }
+    }
+  }
+}
+
+type BucketInfo {
+  name: String
+
+  // When it was created, in milliseconds since 1970 (0 if unknown).
+  created_ms: Int
+}
+
+/*
+  A client with the region and credentials found as the AWS SDKs find them
+  (see aws.session), and the default settings.
+*/
+fn client() -> Client! {
+  client_with(aws.session()?, Settings())
+}
+
+/*
+  A client with your session and settings. For a server of your own:
+
+    let s = aws.session_with("us-east-1", aws.credentials(key, secret, ""))
+    let c = s3.client_with(s, s3.Settings(endpoint: "http://127.0.0.1:9000"))?
+*/
+fn client_with(session: aws.Session, settings: Settings) -> Client! {
+  if settings.part_size < MIN_PART or settings.part_size > MAX_PUT {
+    return Invalid("s3: part_size is from 5 MB to 5 GB (S3's rule), not {settings.part_size} bytes")
+  }
+  if settings.parallel < 1 {
+    return Invalid("s3: parallel is at least 1, not {settings.parallel}")
+  }
+  Client(session, settings, find_server(session, settings.endpoint)?)
+}
+
+private fn find_server(session: aws.Session, endpoint: String) -> Server! {
+  var at = endpoint
+  if at == "" {
+    at = session.endpoint("s3", "s3")
+    // S3's IPv6 addresses aren't named like other services'.
+    let dual = ".{session.region}.api.aws"
+    if at.ends_with(dual) {
+      let china = session.region.starts_with("cn-")
+      at = "{at.slice(0, at.len() - dual.len())}.dualstack.{session.region}.amazonaws.com{if china { ".cn" } else { "" }}"
+    }
+  }
+
+  let u = http.parse_url(at) catch e {
+    return Invalid("s3: the endpoint: {e.message}", {"endpoint": at})
+  }
+  if u.target.contains("?") {
+    return Invalid("s3: the endpoint can't have a query: {at}", {"endpoint": at})
+  }
+  let usual = if u.https { 443 } else { 80 }
+  let name = if u.host.contains(":") { "[{u.host}]" } else { u.host }
+  let shown = if u.port == usual { name } else { "{name}:{u.port}" }
+  let prefix = if u.target.ends_with("/") { u.target.slice(0, u.target.len() - 1) } else { u.target }
+  let is_aws = u.host.ends_with(".amazonaws.com") or u.host.ends_with(".amazonaws.com.cn")
+  Server(u.https, u.host, u.port, shown, prefix, is_aws, u.proxy_for())
+}
+
+// ================================================================ buckets and their objects
+
+// What goes with an object when it's stored. Everything can be left out.
+type PutOptions {
+  // "" is stored as application/octet-stream.
+  content_type: String = ""
+  content_encoding: String = ""
+  content_language: String = ""
+
+  // `attachment; filename="facture.pdf"`: the name a browser saves it as.
+  content_disposition: String = ""
+  cache_control: String = ""
+
+  // Your own names and values, in any language.
+  metadata: Map[String, String] = {}
+
+  // STANDARD_IA, GLACIER...
+  storage_class: String = ""
+
+  // Only if no object has this key yet: "*". Conflict otherwise.
+  if_none_match: String = ""
+
+  // Only if the object still has this ETag. Conflict otherwise.
+  if_match: String = ""
+
+  // Store the SHA-256 with the object, checked by S3 on the way in and by
+  // `get` on the way out. Buckets with Object Lock need it.
+  checksum: Bool = false
+
+  // Any other header S3 knows: "x-amz-tagging", "x-amz-acl",
+  // "x-amz-server-side-encryption"...
+  headers: Map[String, String] = {}
+
+  fn to_headers(self) -> Map[String, String]! {
+    var h = self.headers
+    if self.content_type != "" {
+      h["content-type"] = self.content_type
+    }
+    if self.content_encoding != "" {
+      h["content-encoding"] = self.content_encoding
+    }
+    if self.content_language != "" {
+      h["content-language"] = self.content_language
+    }
+    if self.content_disposition != "" {
+      h["content-disposition"] = self.content_disposition
+    }
+    if self.cache_control != "" {
+      h["cache-control"] = self.cache_control
+    }
+    if self.storage_class != "" {
+      h["x-amz-storage-class"] = self.storage_class
+    }
+    for name in self.metadata.keys() {
+      if not is_token(name) {
+        return Invalid("s3: a metadata name is letters, digits and dashes, not \"{clean(name)}\"", {"metadata": clean(name)})
+      }
+      let value = self.metadata[name] ?? ""
+      if has_control(value) {
+        return Invalid("s3: the metadata {name} can't have line breaks or other control characters", {"metadata": name})
+      }
+      h["x-amz-meta-{name.lower()}"] = encode_word(value)
+    }
+    h
+  }
+
+  // The conditions, for the request that creates the object.
+  fn conditions(self, headers: Map[String, String]) -> Map[String, String] {
+    var h = headers
+    if self.if_none_match != "" {
+      h["if-none-match"] = quoted(self.if_none_match)
+    }
+    if self.if_match != "" {
+      h["if-match"] = quoted(self.if_match)
+    }
+    h
+  }
+
+  // A condition would refuse the second of two tries, though the first
+  // worked.
+  fn conditional(self) -> Bool {
+    self.if_none_match != "" or self.if_match != ""
+  }
+}
+
+// What S3 says of an object it has just stored.
+type Stored {
+  // Without its quotes.
+  etag: String
+
+  // "" when the bucket doesn't keep versions.
+  version_id: String
+
+  // In base64, or "".
+  checksum_sha256: String
+}
+
+// What to download, and on what conditions. Everything can be left out.
+type GetOptions {
+  // One part of the object: s3.bytes_from(0, 100), s3.last_bytes(500), or
+  // HTTP's own "bytes=0-99".
+  range: String = ""
+  version_id: String = ""
+
+  // Conflict when the object has another ETag than this one...
+  if_match: String = ""
+
+  // ...or still this one (s3.not_modified(e) tells).
+  if_none_match: String = ""
+
+  // HTTP dates: s3.http_date(t).
+  if_modified_since: String = ""
+  if_unmodified_since: String = ""
+
+  // Headers S3 should answer with instead of the object's own:
+  // {"content-disposition": "attachment; filename=\"facture.pdf\""}.
+  answer_with: Map[String, String] = {}
+
+  // Any other header S3 knows: "x-amz-server-side-encryption-customer-key"...
+  headers: Map[String, String] = {}
+
+  fn to_headers(self) -> Map[String, String] {
+    var h = self.headers
+    if self.range != "" {
+      h["range"] = self.range
+    }
+    if self.if_match != "" {
+      h["if-match"] = quoted(self.if_match)
+    }
+    if self.if_none_match != "" {
+      h["if-none-match"] = quoted(self.if_none_match)
+    }
+    if self.if_modified_since != "" {
+      h["if-modified-since"] = self.if_modified_since
+    }
+    if self.if_unmodified_since != "" {
+      h["if-unmodified-since"] = self.if_unmodified_since
+    }
+    h
+  }
+
+  fn to_query(self) -> String {
+    var pairs: List[String] = []
+    if self.version_id != "" {
+      pairs.push("versionId={aws.uri_encode(self.version_id)}")
+    }
+    for name in self.answer_with.keys() {
+      pairs.push("response-{aws.uri_encode(name.lower())}={aws.uri_encode(self.answer_with[name] ?? "")}")
+    }
+    pairs.join("&")
+  }
+}
+
+// What's known of an object without its bytes.
+type Info {
+  key: String
+
+  // The whole object's bytes, even when only a range was asked for.
+  size: Int
+
+  // Without its quotes.
+  etag: String
+  content_type: String
+  content_encoding: String
+  content_language: String
+  content_disposition: String
+  cache_control: String
+
+  // In milliseconds since 1970 (0 if unknown).
+  modified_ms: Int
+  metadata: Map[String, String]
+  version_id: String
+
+  // "" is STANDARD.
+  storage_class: String
+
+  // In base64, or "".
+  checksum_sha256: String
+
+  // Every header of the answer, names in lowercase.
+  headers: Map[String, String]
+}
+
+type Object {
+  info: Info
+  body: Bytes
+}
+
+// How to copy. Everything can be left out.
+type CopyOptions {
+  // "" for the same bucket.
+  from_bucket: String = ""
+  from_version: String = ""
+
+  // The copy's own content type, metadata... instead of the original's.
+  replace: PutOptions? = none
+
+  // Only if the original has this ETag.
+  if_match: String = ""
+
+  // Any other header S3 knows.
+  headers: Map[String, String] = {}
+}
+
+// One object that `delete_many` couldn't delete.
+type NotDeleted {
+  key: String
+  code: String
+  message: String
+}
+
+type ListOptions {
+  // Only keys that start with this.
+  prefix: String = ""
+
+  // "/" lists one folder: deeper keys are gathered into `folders`.
+  delimiter: String = ""
+
+  // At most this many per page (S3 gives 1000 at most).
+  limit: Int = 1000
+
+  // Only keys after this one.
+  start_after: String = ""
+
+  // A page's `next`, to get the page after it.
+  token: String = ""
+}
+
+type Entry {
+  key: String
+  size: Int
+  etag: String
+  modified_ms: Int
+  storage_class: String
+}
+
+type Page {
+  objects: List[Entry]
+
+  // What the delimiter gathered: "2026/", with the prefix.
+  folders: List[String]
+
+  // For ListOptions.token; "" on the last page.
+  next: String
+}
+
+/*
+  One bucket, and what can be done with its objects. Keys are any text
+  from 1 to 1024 bytes, except ones with a "." or ".." between slashes,
+  which proxies and servers take for folders.
+*/
+type Bucket {
+  client: Client
+  name: String
+
+  // ---------------------------------------------------------------- uploading
+
+  // Stores `data` under `key`, replacing what was there. Up to 5 GB; for
+  // more, or for a file, see `put_file`.
+  fn put(self, key: String, data: Bytes) -> Stored! {
+    self.put_with(key, data, PutOptions())
+  }
+
+  // `put`, with a content type, metadata, conditions...
+  fn put_with(self, key: String, data: Bytes, o: PutOptions) -> Stored! {
+    var h = o.conditions(o.to_headers()?)
+    if not h.has("content-type") {
+      h["content-type"] = "application/octet-stream"
+    }
+    if o.checksum {
+      h["x-amz-checksum-sha256"] = base64.encode(crypto.sha256(data))
+    }
+    let r = self.client.ask(self.on("PutObject", "PUT", key, "", h, data, not o.conditional())?)?
+    stored(r.headers)
+  }
+
+  /*
+    Stores a file. A big one goes in parts, several at a time, read as
+    they're sent, so it's never whole in memory. If it fails, S3 forgets
+    the parts already sent.
+  */
+  fn put_file(self, key: String, path: String, o: PutOptions) -> Stored! {
+    let f = fs.open(path)?
+    // BinX reads a gzip file as what it unpacks to: stored that way, the
+    // object wouldn't be the file.
+    f.seek(0) catch _ {
+      f.close() catch _ {}
+      return Invalid("s3: {path} is a gzip file, and BinX can only read those unpacked: get its bytes another way, and use `put`", {"path": path})
+    }
+
+    // S3 takes 10,000 parts at most.
+    let size = fs.size(path)?
+    let part = biggest(self.client.settings.part_size, (size + MAX_PARTS - 1) / MAX_PARTS)
+    let r: Stored! = self.put_parts(key, fn() => f.read_block(part), part, o)
+    f.close() catch _ {}
+    r
+  }
+
+  /*
+    Stores what `next` gives, block after block of any size, until it gives
+    none: data as it's made, or received, whose size isn't known. At
+    most 10,000 parts: 80 GB with the default part_size.
+  */
+  fn put_from(self, key: String, next: fn() -> Bytes?!, o: PutOptions) -> Stored! {
+    self.put_parts(key, next, self.client.settings.part_size, o)
+  }
+
+  private fn put_parts(self, key: String, next: fn() -> Bytes?!, part_size: Int, o: PutOptions) -> Stored! {
+    var g = Gatherer(next: next, size: part_size)
+    g.step()
+    match g.trouble {
+      some(e) -> return e
+      none -> {}
+    }
+    if g.last {
+      // All of it in one part: no need for several.
+      return self.put_with(key, g.data, o)
+    }
+
+    let up = self.start_upload(key, o)?
+    match up.send_parts(g, self.client.settings.parallel) {
+      ok(s) -> s
+      err(e) -> {
+        // The parts would stay, and be paid for, unseen.
+        up.abort() catch _ {}
+        return e
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- downloading
+
+  // An object, whole in memory (Settings.max_size at most: 64 MB).
+  fn get(self, key: String) -> Object! {
+    self.get_with(key, GetOptions())
+  }
+
+  // `get`, for a range, a version, or on conditions.
+  fn get_with(self, key: String, o: GetOptions) -> Object! {
+    let max = self.client.settings.max_size
+    let r = self.fetch(key, o, fn(_b: Bytes) -> ! {}, max)?
+    let body = join(r.parts)
+    // S3 gives back the SHA-256 stored with a whole object; one of a
+    // multipart upload ("...-3") is of its parts' own.
+    let sum = r.info.checksum_sha256
+    if o.range == "" and sum != "" and not sum.contains("-") and base64.encode(crypto.sha256(body)) != sum {
+      return Failed("s3: GetObject {self.name}/{key}: the bytes received don't match the object's SHA-256", {"code": "ChecksumMismatch"})
+    }
+    Object(r.info, body)
+  }
+
+  /*
+    Gives an object's bytes to `sink` as they arrive, up to 64 KB at a
+    time: any size, without holding it in memory. If the connection breaks
+    on the way, the download goes on from there, provided the object
+    hasn't changed. A failure of `sink` ends it.
+  */
+  fn get_to(self, key: String, sink: fn(Bytes) -> !, o: GetOptions) -> Info! {
+    self.fetch(key, o, sink, -1)?.info
+  }
+
+  // Downloads an object into a file (created, or replaced), which is
+  // removed if the download fails.
+  fn get_file(self, key: String, path: String, o: GetOptions) -> Info! {
+    // The file is only touched once the object is there.
+    let start = self.open(key, o)?
+    let f = fs.create(path) catch e {
+      start.body.wire.close()
+      return e
+    }
+    let r: Fetched! = self.follow(start, key, o, fn(b: Bytes) => f.write_block(b), -1)
+    let closed: ! = f.close()
+    match r {
+      err(e) -> {
+        fs.remove(path) catch _ {}
+        return e
+      }
+      ok(got) -> {
+        closed?
+        got.info
+      }
+    }
+  }
+
+  private fn fetch(self, key: String, o: GetOptions, sink: fn(Bytes) -> !, max: Int) -> Fetched! {
+    self.follow(self.open(key, o)?, key, o, sink, max)
+  }
+
+  // Asks for an object: the answer's head, its body still to come.
+  private fn open(self, key: String, o: GetOptions) -> Answer! {
+    var h = o.to_headers()
+    if o.range == "" {
+      h["x-amz-checksum-mode"] = "ENABLED"
+    }
+    var a = self.on("GetObject", "GET", key, o.to_query(), h, nothing(), true)?
+    a.whole = -1
+    self.client.call(a)
+  }
+
+  // Reads a body to its end: into `parts` when `max` isn't -1, else to
+  // `sink`.
+  private fn follow(self, start: Answer, key: String, o: GetOptions, sink: fn(Bytes) -> !, max: Int) -> Fetched! {
+    let what = "s3: GetObject {self.name}/{key}"
+    let info = info_of(key, start.headers)
+    let expected = start.body.left
+    let sized = start.body.mode == SIZED
+    if max >= 0 and sized and expected > max {
+      start.body.wire.close()
+      return Invalid("{what}: {expected} bytes, more than the {max} allowed in memory (max_size): use get_to or get_file", {"size": "{expected}"})
+    }
+    let total = self.client.settings.total_ms
+    let deadline = if total > 0 { time.now_ms() + total } else { 0 }
+
+    var parts: List[Bytes] = []
+    var answer = start
+    var body = start.body
+    body.deadline = deadline
+    var got = 0
+    var tries = 1
+    // How far it was when the attempts were last counted from 1.
+    var mark = 0
+
+    while true {
+      body.next()
+      match body.trouble {
+        none -> {}
+        some(e) -> {
+          body.wire.close()
+          let late = deadline > 0 and time.now_ms() >= deadline
+          if not sized or info.etag == "" or not is_unavailable(e) or late {
+            return failure_with("{what}: {e.message}", e)
+          }
+          if got - mark >= PROGRESS {
+            mark = got
+            tries = 1
+          }
+          if tries >= self.client.session.attempts {
+            return Unavailable("{what}: {e.message}, after {got} of {expected} bytes")
+          }
+          time.sleep(aws.backoff(tries))
+          tries += 1
+
+          // The rest, of the same object only.
+          let from = range_start(start.headers) + got
+          var rest = o
+          rest.range = "bytes={from}-{range_start(start.headers) + expected - 1}"
+          rest.if_match = info.etag
+          rest.if_none_match = ""
+          rest.if_modified_since = ""
+          answer = self.open(key, rest)?
+          if answer.code != 206 or range_start(answer.headers) != from or answer.body.left != expected - got {
+            answer.body.wire.close()
+            return Failed("{what}: the server answered another range than the one asked for")
+          }
+          body = answer.body
+          body.deadline = deadline
+          continue
+        }
+      }
+      if body.finished {
+        break
+      }
+
+      got += body.piece.len()
+      if max < 0 {
+        sink(body.piece) catch e {
+          body.wire.close()
+          return e
+        }
+      } else {
+        if got > max {
+          body.wire.close()
+          return Invalid("{what}: more than the {max} bytes allowed in memory (max_size): use get_to or get_file")
+        }
+        parts.push(body.piece)
+      }
+    }
+    body.leave(answer.reusable)
+    Fetched(info, parts)
+  }
+
+  // ---------------------------------------------------------------- other operations
+
+  // An object's size, type, metadata... NotFound when it isn't there.
+  fn head(self, key: String) -> Info! {
+    self.head_with(key, GetOptions())
+  }
+
+  fn head_with(self, key: String, o: GetOptions) -> Info! {
+    var h = o.to_headers()
+    h["x-amz-checksum-mode"] = "ENABLED"
+    let r = self.client.ask(self.on("HeadObject", "HEAD", key, o.to_query(), h, nothing(), true)?)?
+    info_of(key, r.headers)
+  }
+
+  fn exists(self, key: String) -> Bool! {
+    self.head(key) catch NotFound {
+      return false
+    }
+    true
+  }
+
+  // Deletes an object. Deleting one that isn't there works too, as S3 has it.
+  fn delete(self, key: String) -> ! {
+    self.delete_version(key, "")
+  }
+
+  // Deletes one version of an object, for good.
+  fn delete_version(self, key: String, version_id: String) -> ! {
+    let query = GetOptions(version_id: version_id).to_query()
+    self.client.ask(self.on("DeleteObject", "DELETE", key, query, {}, nothing(), true)?)?
+  }
+
+  /*
+    Deletes many objects, 1000 per request. Gives the ones S3 couldn't
+    delete, with why: an empty list when all went.
+  */
+  fn delete_many(self, keys: List[String]) -> List[NotDeleted]! {
+    var failed: List[NotDeleted] = []
+    var at = 0
+    while at < keys.len() {
+      let w = delete_list(keys, at)?
+      at += DELETE_AT_ONCE
+      let body = w.to_bytes()
+      // S3 asks for a checksum on this one.
+      let h = {"content-type": "application/xml", "content-md5": base64.encode(crypto.md5(body))}
+      var a = Ask(op: "DeleteObjects", method: "POST", bucket: check_bucket(self.name)?, query: "delete=", headers: h, body: body)
+      a.late = true
+      let root = self.client.ask_xml(a, "DeleteResult")?
+      for e in root.children_named("Error") {
+        failed.push(NotDeleted(e.value("Key") ?? "", e.value("Code") ?? "", e.value("Message") ?? ""))
+      }
+    }
+    failed
+  }
+
+  // Copies an object within the bucket, on S3's side: nothing is
+  // downloaded. Up to 5 GB; for more, see `Upload.copy_part`.
+  fn copy(self, from: String, to: String) -> Stored! {
+    self.copy_with(from, to, CopyOptions())
+  }
+
+  // `copy`, from another bucket or version, or with other metadata.
+  fn copy_with(self, from: String, to: String, o: CopyOptions) -> Stored! {
+    var h = o.headers
+    var again = true
+    match o.replace {
+      none -> {}
+      some(p) -> {
+        let own = p.conditions(p.to_headers()?)
+        for name in own.keys() {
+          h[name] = own[name] ?? ""
+        }
+        h["x-amz-metadata-directive"] = "REPLACE"
+        if p.checksum {
+          h["x-amz-checksum-algorithm"] = "SHA256"
+        }
+        again = not p.conditional()
+      }
+    }
+    if o.if_match != "" {
+      h["x-amz-copy-source-if-match"] = quoted(o.if_match)
+    }
+    h["x-amz-copy-source"] = self.source(from, o.from_bucket, o.from_version)?
+
+    var a = self.on("CopyObject", "PUT", to, "", h, nothing(), again)?
+    a.late = true
+    let answer = self.client.ask(a)?
+    let root = read_xml(answer.data) catch _ {
+      return Failed("s3: {a.what()}: the answer can't be read")
+    }
+    Stored(unquoted(root.value("ETag") ?? ""), answer.headers["x-amz-version-id"] ?? "", root.value("ChecksumSHA256") ?? "")
+  }
+
+  // x-amz-copy-source: what to copy.
+  fn source(self, key: String, bucket: String, version: String) -> String! {
+    let from = check_bucket(if bucket == "" { self.name } else { bucket })?
+    let v = if version == "" { "" } else { "?versionId={aws.uri_encode(version)}" }
+    "/{from}/{encode_key(check_key(key)?)}{v}"
+  }
+
+  // ---------------------------------------------------------------- listing
+
+  // One page of objects, in the keys' order. The next one:
+  // `ListOptions(token: page.next)`, with the same prefix and delimiter.
+  fn list(self, o: ListOptions) -> Page! {
+    var q = "list-type=2&encoding-type=url&max-keys={o.limit}"
+    for pair in [["prefix", o.prefix], ["delimiter", o.delimiter], ["start-after", o.start_after], ["continuation-token", o.token]] {
+      if pair[1] != "" {
+        q = "{q}&{pair[0]}={aws.uri_encode(pair[1])}"
+      }
+    }
+    let a = Ask(op: "ListObjectsV2", method: "GET", bucket: check_bucket(self.name)?, query: q)
+    let answer = self.client.ask(a)?
+    let page = read_page(answer.data) catch e {
+      return Failed("s3: {a.what()}: {e.message}")
+    }
+    if page.next != "" and page.next == o.token {
+      return Failed("s3: {a.what()}: the server gave the same page again")
+    }
+    page
+  }
+
+  // Every object whose key starts with `prefix` ("": all), page after page.
+  // Settings.max_list at most: for more, use `list`.
+  fn list_all(self, prefix: String) -> List[Entry]! {
+    var all: List[Entry] = []
+    var token = ""
+    var pages = 0
+    while true {
+      let page = self.list(ListOptions(prefix: prefix, token: token))?
+      pages += 1
+      for e in page.objects {
+        all.push(e)
+      }
+      if page.next == "" {
+        return all
+      }
+      self.enough(all.len() + pages, "objects")?
+      token = page.next
+    }
+  }
+
+  // A server that never stops giving pages mustn't fill the memory.
+  private fn enough(self, count: Int, what: String) -> ! {
+    let max = self.client.settings.max_list
+    if count >= max {
+      return Invalid("s3: {self.name}: more than {max} {what} (max_list)")
+    }
+  }
+
+  // ---------------------------------------------------------------- presigned links
+
+  // A link that downloads this object, for `seconds` (7 days at most),
+  // without credentials.
+  fn presign_get(self, key: String, seconds: Int) -> String! {
+    self.presign_get_with(key, seconds, GetOptions())
+  }
+
+  // `presign_get`, for a version, or with `answer_with` (a file name).
+  fn presign_get_with(self, key: String, seconds: Int, o: GetOptions) -> String! {
+    self.presign("GET", key, seconds, o.to_query(), o.to_headers())
+  }
+
+  // A link that uploads this object: a PUT with the bytes as its body.
+  fn presign_put(self, key: String, seconds: Int) -> String! {
+    self.presign("PUT", key, seconds, "", {})
+  }
+
+  /*
+    `presign_put`, where the upload must have this content type, metadata,
+    conditions...: they're signed, so the PUT has to carry `headers`
+    exactly.
+  */
+  fn presign_put_with(self, key: String, seconds: Int, o: PutOptions) -> Presigned! {
+    let h = o.conditions(o.to_headers()?)
+    Presigned(self.presign("PUT", key, seconds, "", h)?, h)
+  }
+
+  // A link for any method; `query` is encoded already ("versionId=7").
+  fn presign(self, method: String, key: String, seconds: Int, query: String, headers: Map[String, String]) -> String! {
+    let place = self.client.place(check_bucket(self.name)?, check_key(key)?)?
+    let url = if query == "" { place.url } else { "{place.url}?{query}" }
+    aws.presign_s3(method, url, headers, seconds, self.client.session.region, self.client.session.credentials()?, time.now())
+  }
+
+  // ---------------------------------------------------------------- multipart
+
+  /*
+    Starts an object sent in parts (see `Upload`). `put_file` and
+    `put_from` do all of this by themselves.
+  */
+  fn start_upload(self, key: String, o: PutOptions) -> Upload! {
+    var h = o.to_headers()?
+    if not h.has("content-type") {
+      h["content-type"] = "application/octet-stream"
+    }
+    if o.checksum {
+      h["x-amz-checksum-algorithm"] = "SHA256"
+    }
+    let a = self.on("CreateMultipartUpload", "POST", key, "uploads=", h, nothing(), true)?
+    let root = self.client.ask_xml(a, "InitiateMultipartUploadResult")?
+    let id = root.value("UploadId") ?? ""
+    if id == "" {
+      return Failed("s3: {a.what()}: the answer has no upload id")
+    }
+    Upload(self, key, id, o)
+  }
+
+  // An upload started before, perhaps by another program: `id` is
+  // `Upload.id`, and `o` what it was started with.
+  fn upload(self, key: String, id: String, o: PutOptions) -> Upload {
+    Upload(self, key, id, o)
+  }
+
+  // The uploads started and neither completed nor aborted, for keys that
+  // start with `prefix`. Their parts take room, and are paid for.
+  fn uploads(self, prefix: String) -> List[UploadInfo]! {
+    var all: List[UploadInfo] = []
+    var pages = 0
+    var from = ""
+    while true {
+      let q = "uploads=&encoding-type=url&prefix={aws.uri_encode(prefix)}{from}"
+      let a = Ask(op: "ListMultipartUploads", method: "GET", bucket: check_bucket(self.name)?, query: q)
+      let root = self.client.ask_xml(a, "ListMultipartUploadsResult")?
+      let coded = (root.value("EncodingType") ?? "") == "url"
+      for u in root.children_named("Upload") {
+        all.push(UploadInfo(decoded(u.value("Key") ?? "", coded), u.value("UploadId") ?? "", iso_ms(u.value("Initiated") ?? "")))
+      }
+      if (root.value("IsTruncated") ?? "") != "true" {
+        return all
+      }
+      pages += 1
+      self.enough(all.len() + pages, "uploads")?
+      let next = "&key-marker={aws.uri_encode(decoded(root.value("NextKeyMarker") ?? "", coded))}&upload-id-marker={aws.uri_encode(root.value("NextUploadIdMarker") ?? "")}"
+      if next == from {
+        return Failed("s3: {a.what()}: the server gave the same page again")
+      }
+      from = next
+    }
+  }
+
+  // A request about one object.
+  fn on(self, op: String, method: String, key: String, query: String, headers: Map[String, String], body: Bytes, again: Bool) -> Ask! {
+    Ask(op: op, method: method, bucket: check_bucket(self.name)?, key: check_key(key)?, query: query, headers: headers, body: body, again: again)
+  }
+}
+
+// A link, and the headers its request must carry.
+type Presigned {
+  url: String
+  headers: Map[String, String]
+}
+
+// What a download gave: `parts` only when it's kept in memory.
+type Fetched {
+  info: Info
+  parts: List[Bytes]
+}
+
+// ================================================================ multipart
+
+// One part S3 has.
+type Part {
+  // From 1 to 10,000.
+  number: Int
+  etag: String
+  size: Int
+
+  // In base64, or "".
+  checksum_sha256: String
+}
+
+type UploadInfo {
+  key: String
+  id: String
+  started_ms: Int
+}
+
+/*
+  An object on its way, in parts: numbered from 1, sent in any order, by
+  any process, and put together by `complete`. Each is from 5 MB to 5 GB,
+  but the last one can be smaller.
+*/
+type Upload {
+  bucket: Bucket
+  key: String
+  id: String
+  options: PutOptions
+
+  // Sends one part. The same number again replaces it.
+  fn part(self, number: Int, data: Bytes) -> Part! {
+    var h: Map[String, String] = {}
+    if self.options.checksum {
+      h["x-amz-checksum-sha256"] = base64.encode(crypto.sha256(data))
+    }
+    let r = self.bucket.client.ask(self.on("UploadPart", "PUT", self.numbered(number)?, h, data)?)?
+    Part(number, unquoted(r.headers["etag"] ?? ""), data.len(), h["x-amz-checksum-sha256"] ?? "")
+  }
+
+  // Makes a part from an object S3 already has, or from a range of it
+  // (s3.bytes_from; "" for all): how objects over 5 GB are copied.
+  // `from_bucket` is "" for the same bucket.
+  fn copy_part(self, number: Int, from: String, from_bucket: String, range: String) -> Part! {
+    var h = {"x-amz-copy-source": self.bucket.source(from, from_bucket, "")?}
+    if range != "" {
+      h["x-amz-copy-source-range"] = range
+    }
+    var a = self.on("UploadPartCopy", "PUT", self.numbered(number)?, h, nothing())?
+    a.late = true
+    let root = self.bucket.client.ask_xml(a, "CopyPartResult")?
+    Part(number, unquoted(root.value("ETag") ?? ""), 0, root.value("ChecksumSHA256") ?? "")
+  }
+
+  /*
+    Puts the parts together, in their numbers' order: the object exists
+    from then on. If the answer is lost, whether it was done isn't known
+    (`maybe_done` in the failure's fields): `head` tells.
+  */
+  fn complete(self, parts: List[Part]) -> Stored! {
+    if parts.len() == 0 {
+      return Invalid("s3: {self.key}: an upload needs at least one part")
+    }
+    var out = ["<CompleteMultipartUpload xmlns=\"{NAMESPACE}\">"]
+    for p in in_order(parts) {
+      let sum = if p.checksum_sha256 == "" { "" } else { "<ChecksumSHA256>{xml.escape(p.checksum_sha256)}</ChecksumSHA256>" }
+      out.push("<Part><PartNumber>{p.number}</PartNumber><ETag>&quot;{xml.escape(p.etag)}&quot;</ETag>{sum}</Part>")
+    }
+    out.push("</CompleteMultipartUpload>")
+
+    let h = self.options.conditions({"content-type": "application/xml"})
+    var a = self.on("CompleteMultipartUpload", "POST", self.whole(), h, out.join("").to_bytes())?
+    a.late = true
+    a.again = false
+    let answer = self.bucket.client.ask(a)?
+    let root = read_xml(answer.data) catch _ {
+      return Failed("s3: {a.what()}: the answer can't be read", {"maybe_done": "yes"})
+    }
+    Stored(unquoted(root.value("ETag") ?? ""), answer.headers["x-amz-version-id"] ?? "", root.value("ChecksumSHA256") ?? "")
+  }
+
+  // Gives up: S3 forgets the parts.
+  fn abort(self) -> ! {
+    self.bucket.client.ask(self.on("AbortMultipartUpload", "DELETE", self.whole(), {}, nothing())?)?
+  }
+
+  // The parts S3 has so far: what's left to send after an interruption.
+  fn parts(self) -> List[Part]! {
+    var all: List[Part] = []
+    var marker = 0
+    while true {
+      let a = self.on("ListParts", "GET", "{self.whole()}&part-number-marker={marker}", {}, nothing())?
+      let root = self.bucket.client.ask_xml(a, "ListPartsResult")?
+      for p in root.children_named("Part") {
+        all.push(Part((p.value("PartNumber") ?? "").to_int() ?? 0, unquoted(p.value("ETag") ?? ""), (p.value("Size") ?? "").to_int() ?? 0, p.value("ChecksumSHA256") ?? ""))
+      }
+      if (root.value("IsTruncated") ?? "") != "true" {
+        return all
+      }
+      // Always further, so it ends.
+      let next = (root.value("NextPartNumberMarker") ?? "").to_int() ?? 0
+      if next <= marker or next > MAX_PARTS {
+        return Failed("s3: {a.what()}: the server gave the same page again")
+      }
+      marker = next
+    }
+  }
+
+  // A link that uploads one part, for a browser say. The PUT's answer has
+  // the part's ETag in its ETag header.
+  fn presign_part(self, number: Int, seconds: Int) -> String! {
+    self.bucket.presign("PUT", self.key, seconds, self.numbered(number)?, {})
+  }
+
+  private fn whole(self) -> String {
+    "uploadId={aws.uri_encode(self.id)}"
+  }
+
+  private fn numbered(self, number: Int) -> String! {
+    if number < 1 or number > MAX_PARTS {
+      return Invalid("s3: {self.key}: part numbers go from 1 to {MAX_PARTS}, not {number}", {"part": "{number}"})
+    }
+    "partNumber={number}&{self.whole()}"
+  }
+
+  fn on(self, op: String, method: String, query: String, headers: Map[String, String], body: Bytes) -> Ask! {
+    self.bucket.on(op, method, self.key, query, headers, body, true)
+  }
+
+  // Sends the part `start` holds, then the ones it goes on to gather,
+  // `parallel` at a time, and completes the upload.
+  fn send_parts(self, start: Gatherer, parallel: Int) -> Stored! {
+    let results: Channel[Part!] = channel()
+    var g = start
+    var number = 1
+    var flying = 0
+    var more = true
+    var parts: List[Part] = []
+    var failed: Error? = none
+
+    while more or flying > 0 {
+      if more and flying < parallel {
+        spawn send_one(self, number, g.data, results)
+        flying += 1
+        if g.last {
+          more = false
+          continue
+        }
+        g.step()
+        number += 1
+        match g.trouble {
+          some(e) -> failed = e
+          none -> if number > MAX_PARTS {
+            failed = invalid("s3: {self.key}: more than {MAX_PARTS} parts of {g.size} bytes: choose a bigger part_size")
+          }
+        }
+      } else {
+        let got: Part! = results.receive() ?? Unavailable("s3: {self.key}: a part's process stopped")
+        flying -= 1
+        match got {
+          ok(p) -> parts.push(p)
+          err(e) -> failed = e
+        }
+      }
+      match failed {
+        some(_e) -> more = false
+        none -> {}
+      }
+    }
+    match failed {
+      some(e) -> return e
+      none -> self.complete(parts)
+    }
+  }
+}
+
+private fn send_one(up: Upload, number: Int, data: Bytes, results: Channel[Part!]) {
+  results.send(up.part(number, data))
+}
+
+// Gathers blocks of any size into parts of `size` bytes.
+type Gatherer {
+  next: fn() -> Bytes?!
+  size: Int
+
+  // The part `step` gathered, whether it's the last one, and what kept it
+  // from being gathered.
+  data: Bytes = "".to_bytes()
+  last: Bool = false
+  trouble: Error? = none
+
+  // What came after it.
+  blocks: List[Bytes] = []
+  held: Int = 0
+
+  // The next part. It reads one block further, to know if it's the last.
+  var fn step(self) {
+    let next = self.next
+    while self.held <= self.size and not self.last {
+      match next() {
+        ok(got) -> match got {
+          some(b) -> {
+            if b.len() > 0 {
+              self.blocks.push(b)
+              self.held += b.len()
+            }
+          }
+          none -> self.last = true
+        }
+        err(e) -> {
+          self.trouble = e
+          return
+        }
+      }
+    }
+
+    let all = join(self.blocks)
+    if self.held <= self.size {
+      self.data = all
+      self.blocks = []
+      self.held = 0
+    } else {
+      self.last = false
+      self.data = all.slice(0, self.size)
+      self.blocks = [all.slice(self.size, all.len())]
+      self.held -= self.size
+    }
+  }
+}
+
+// The parts in their numbers' order (they come back in any order).
+private fn in_order(parts: List[Part]) -> List[Part] {
+  var slots: Map[Int, Part] = {}
+  for p in parts {
+    slots[p.number] = p
+  }
+  var out: List[Part] = []
+  for n in 1..MAX_PARTS + 1 {
+    match slots[n] {
+      some(p) -> out.push(p)
+      none -> {}
+    }
+  }
+  out
+}
+
+// ================================================================ limits and constants
+
+let NAMESPACE = "http://s3.amazonaws.com/doc/2006-03-01/"
+let EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// S3's own: the smallest part, the biggest PUT, the most parts, keys per
+// DeleteObjects, and bytes in a key.
+let MIN_PART = 5_242_880
+let MAX_PUT = 5_368_709_120
+let MAX_PARTS = 10_000
+let DELETE_AT_ONCE = 1000
+let MAX_KEY = 1024
+
+// The biggest XML answer read, and the biggest head.
+let MAX_XML = 16_777_216
+let MAX_HEAD = 65_536
+let MAX_LINE = 8192
+
+// Bodies over this are sent by a process of their own, so a server that
+// stops reading can be given up on, in blocks of this many bytes.
+let SMALL_BODY = 65_536
+let SEND_BLOCK = 262_144
+
+// A download that broke after this much more counts its attempts afresh.
+let PROGRESS = 1_048_576
+
+// Servers close a connection unused for a minute or so: 50 seconds here.
+let IDLE_MS = 50_000
+
+// How a body's end is known.
+let SIZED = 0
+let CHUNKED = 1
+
+// ================================================================ calling
+
+// A request, before it's signed.
+type Ask {
+  // S3's name for it: PutObject.
+  op: String
+  method: String
+  bucket: String = ""
+  key: String = ""
+
+  // Encoded: "list-type=2&prefix=2026%2F".
+  query: String = ""
+  headers: Map[String, String] = {}
+  body: Bytes = "".to_bytes()
+
+  /*
+    Doing it twice is doing it once, so it's tried again even when its
+    answer was lost. Not so for a request with a condition (the second
+    try would be refused because the first worked), creating a bucket, or
+    completing an upload.
+  */
+  again: Bool = true
+
+  // It may answer 200, and then a failure in the body.
+  late: Bool = false
+
+  // Read the whole answer, up to this many bytes; -1 leaves it to be read.
+  whole: Int = MAX_XML
+
+  fn what(self) -> String {
+    if self.bucket == "" {
+      return self.op
+    }
+    "{self.op} {self.bucket}{if self.key == "" { "" } else { "/{clean(self.key)}" }}"
+  }
+}
+
+type Answer {
+  code: Int
+  headers: Map[String, String]
+  body: Body
+  data: Bytes
+
+  // The connection can carry another request after this answer.
+  reusable: Bool
+}
+
+type Place {
+  host: String
+  path: String
+  url: String
+}
+
+/*
+  An answer that isn't a success, as a failure of the right kind, with S3's
+  error code in the field `code`, and also `status`, `request_id`, `bucket`,
+  `key`, and the bucket's `region` when the request went to the wrong one.
+*/
+private fn s3_failure(a: Ask, r: Answer) -> Error {
+  var code = ""
+  var message = ""
+  var region = r.headers["x-amz-bucket-region"] ?? ""
+  var id = r.headers["x-amz-request-id"] ?? ""
+  match read_xml(r.data) {
+    ok(root) -> {
+      code = root.value("Code") ?? ""
+      message = root.value("Message") ?? ""
+      region = root.value("Region") ?? region
+      id = root.value("RequestId") ?? id
+    }
+    err(_e) -> {}
+  }
+
+  // HEAD's answers have no body, and proxies' aren't S3's.
+  if code == "" {
+    match r.code {
+      304 -> code = "NotModified"
+      403 -> code = "AccessDenied"
+      404 -> code = if a.key == "" { "NoSuchBucket" } else { "NotFound" }
+      412 -> code = "PreconditionFailed"
+      416 -> code = "InvalidRange"
+      _ -> {}
+    }
+  }
+  if message == "" {
+    message = match r.code {
+      304 -> "it hasn't changed"
+      403 -> "not allowed"
+      404 -> "it doesn't exist"
+      412 -> "a condition doesn't hold"
+      _ -> "HTTP status {r.code}"
+    }
+  }
+  if (r.code == 301 or r.code == 307 or r.code == 400) and region != "" {
+    message = "{message} (the bucket is in {region}: use session.in_region(\"{region}\"))"
+  }
+
+  var fields = {"code": code, "status": "{r.code}", "request_id": id, "server_date": r.headers["date"] ?? "", "bucket": a.bucket, "key": a.key}
+  if region != "" {
+    fields["region"] = region
+  }
+  if worth_retrying(a, code, r.code) {
+    fields["retry"] = "yes"
+  }
+  made(kind_of(code, r.code, "s3: {a.what()}: {clean(message)}{if code == "" { "" } else { " [{clean(code)}]" }}", fields))
+}
+
+/*
+  Throttling and "try later" were not done, so any request may go again. A
+  500 or a gateway's 502 or 504 may have been: only what's safe to repeat.
+*/
+private fn worth_retrying(a: Ask, code: String, status: Int) -> Bool {
+  if status == 503 or status == 429 or one_of(code, ["SlowDown", "ServiceUnavailable", "Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequests", "RequestTimeout"]) {
+    return true
+  }
+  a.again and (status == 500 or status == 502 or status == 504 or code == "InternalError")
+}
+
+private fn kind_of(code: String, status: Int, text: String, fields: Map[String, String]) -> ! {
+  if one_of(code, ["InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken", "InvalidToken", "TokenRefreshRequired", "RequestTimeTooSkewed", "AuthorizationHeaderMalformed"]) or status == 401 {
+    return Unauthorized(text, fields)
+  }
+  if fields.has("retry") or status >= 500 or code == "InternalError" {
+    return Unavailable(text, fields)
+  }
+  if status == 404 or code.starts_with("NoSuch") {
+    return NotFound(text, fields)
+  }
+  if status == 304 or status == 409 or status == 412 or code == "PreconditionFailed" {
+    return Conflict(text, fields)
+  }
+  if status == 403 or code == "AccessDenied" {
+    return Forbidden(text, fields)
+  }
+  if status >= 300 {
+    return Invalid(text, fields)
+  }
+  Failed(text, fields)
+}
+
+// The error a failing call gives, as a value.
+private fn made(r: !) -> Error {
+  var out: Error? = none
+  r catch e { out = e }
+  out ?? panic("s3: no failure")
+}
+
+private fn invalid(text: String) -> Error {
+  let r: ! = Invalid(text)
+  made(r)
+}
+
+// `e` with another message.
+private fn failure_with(text: String, e: Error) -> Error {
+  let r: ! = if is_unavailable(e) { Unavailable(text, e.fields) } else { Invalid(text, e.fields) }
+  made(r)
+}
+
+private fn is_unavailable(e: Error) -> Bool {
+  match e.kind {
+    Unavailable -> true
+    _ -> false
+  }
+}
+
+private fn is_forbidden(e: Error) -> Bool {
+  match e.kind {
+    Forbidden -> true
+    _ -> false
+  }
+}
+
+// Whether a failure only says that the object hasn't changed
+// (GetOptions.if_none_match and if_modified_since).
+fn not_modified(e: Error) -> Bool {
+  (e.fields["code"] ?? "") == "NotModified"
+}
+
+// ================================================================ the wire
+
+// A connection to the server, plain or TLS.
+type Wire {
+  plain: net.Conn?
+  secure: tls.Conn?
+
+  // Which kept connections it belongs with, and since when it's unused.
+  key: String
+  since: Int
+
+  fn write(self, data: Bytes) -> Bool {
+    match self.secure {
+      some(c) -> c.write_bytes(data)
+      none -> match self.plain {
+        some(c) -> c.write_bytes(data)
+        none -> false
+      }
+    }
+  }
+
+  // What came, none when the server closed; a failure after `ms`.
+  fn read(self, ms: Int) -> Bytes?! {
+    match self.secure {
+      some(c) -> c.read_bytes_within(ms)
+      none -> match self.plain {
+        some(c) -> c.read_bytes_within(ms)
+        none -> none
+      }
+    }
+  }
+
+  fn close(self) {
+    match self.secure {
+      some(c) -> c.close()
+      none -> match self.plain {
+        some(c) -> c.close()
+        none -> {}
+      }
+    }
+  }
+
+  // Leaves the connection for the next request, of any process.
+  fn keep(self) {
+    let idle: Channel[Wire] = channel_named(self.key)
+    var kept = self
+    kept.since = time.now_ms()
+    idle.send(kept)
+  }
+
+  /*
+    Sends a request: false if the server closed before the end. A big body
+    goes from a process of its own: writing has no time limit in BinX, so
+    when nothing moves for `quiet` ms, that process is stopped.
+  */
+  fn send_all(self, head: Bytes, body: Bytes, quiet: Int) -> Bool! {
+    if body.len() <= SMALL_BODY {
+      return self.write(head + body)
+    }
+    let moved: Channel[Bool] = channel()
+    let p = spawn push(self, head, body, moved)
+    var at = 0
+    while at < body.len() {
+      match moved.receive_within(quiet) {
+        Message(ok) -> if not ok {
+          return false
+        }
+        _ -> {
+          p.stop()
+          return Unavailable("the server stopped reading for {quiet} ms")
+        }
+      }
+      at += SEND_BLOCK
+    }
+    true
+  }
+}
+
+private fn push(w: Wire, head: Bytes, body: Bytes, moved: Channel[Bool]) {
+  var ok = w.write(head)
+  var at = 0
+  while ok and at < body.len() {
+    let end = smallest(at + SEND_BLOCK, body.len())
+    ok = w.write(body.slice(at, end))
+    moved.send(ok)
+    at = end
+  }
+  if at == 0 {
+    moved.send(false)
+  }
+}
+
+// A kept connection that the server hasn't closed.
+private fn take_idle(key: String) -> Wire? {
+  let idle: Channel[Wire] = channel_named(key)
+  while true {
+    match idle.receive_within(0).value() {
+      some(w) -> {
+        if time.now_ms() - w.since < IDLE_MS and still_open(w) {
+          return w
+        }
+        w.close()
+      }
+      none -> return none
+    }
+  }
+}
+
+// Nothing to read, and not closed. (Something to read would be an answer to
+// no question.)
+private fn still_open(w: Wire) -> Bool {
+  match w.read(0) {
+    ok(_b) -> false
+    err(_e) -> true
+  }
+}
+
+// An answer's head, and its body ready to be read.
+private fn read_head(w: Wire, method: String, quiet: Int) -> Answer! {
+  let deadline = time.now_ms() + quiet
+  let blank = "\r\n\r\n".to_bytes()
+  var data = nothing()
+  while true {
+    var end = data.find(blank) ?? -1
+    while end < 0 {
+      if data.len() > MAX_HEAD {
+        return Invalid("the answer's head is larger than {MAX_HEAD} bytes")
+      }
+      let left = deadline - time.now_ms()
+      if left <= 0 {
+        return Unavailable("no answer within {quiet} ms")
+      }
+      let more = w.read(left) catch _ {
+        return Unavailable("no answer within {quiet} ms")
+      }
+      match more {
+        some(b) -> data = data + b
+        none -> {
+          if data.len() == 0 {
+            return Unavailable("the server closed the connection without answering", {"closed": "yes"})
+          }
+          return Unavailable("the server closed the connection in the middle of its answer")
+        }
+      }
+      end = data.find(blank) ?? -1
+    }
+
+    let head = raw_text(data.slice(0, end))
+    let rest = data.slice(end + 4, data.len())
+    let code = status_of(head)
+    if code < 100 {
+      return Invalid("the server's answer isn't HTTP")
+    }
+    // 100 Continue and its like come before the answer.
+    if code < 200 {
+      data = rest
+      continue
+    }
+
+    let headers = headers_of(head)
+    let stays = head.starts_with("HTTP/1.1") and not (headers["connection"] ?? "").lower().contains("close")
+    var body = Body(wire: w, buf: rest, quiet: quiet)
+    if method == "HEAD" or code == 204 or code == 304 or (method == "CONNECT" and code == 200) {
+      return Answer(code, headers, body, nothing(), stays)
+    }
+    if (headers["transfer-encoding"] ?? "").lower().contains("chunked") {
+      body.mode = CHUNKED
+      return Answer(code, headers, body, nothing(), stays)
+    }
+    match headers["content-length"] {
+      some(text) -> {
+        body.left = text.to_int() ?? -1
+        if body.left < 0 {
+          return Invalid("the answer's length isn't a number: {clean(text)}")
+        }
+        return Answer(code, headers, body, nothing(), stays)
+      }
+      none -> {
+        // It would end when the connection does, which can't be told from a
+        // connection that breaks. S3 always says.
+        body.trouble = invalid("the answer doesn't say how long it is")
+        return Answer(code, headers, body, nothing(), false)
+      }
+    }
+  }
+}
+
+// "HTTP/1.1 200 OK" is 200; 0 if it isn't HTTP.
+private fn status_of(head: String) -> Int {
+  if not head.starts_with("HTTP/1.") or head.len() < 12 {
+    return 0
+  }
+  head.slice(9, 12).to_int() ?? 0
+}
+
+private fn headers_of(head: String) -> Map[String, String] {
+  var out: Map[String, String] = {}
+  for line in head.split("\r\n") {
+    match line.find(":") {
+      some(i) -> out[line.slice(0, i).lower()] = line.slice(i + 1, line.len()).trim()
+      none -> {}
+    }
+  }
+  out
+}
+
+/*
+  A body as it arrives: `next` puts what came in `piece`, or says it's
+  `finished`, or what went wrong in `trouble`.
+*/
+type Body {
+  wire: Wire
+  mode: Int = SIZED
+
+  // Bytes to come: of the body, or of the current chunk.
+  left: Int = 0
+
+  // What was read and not given yet: `buf` from `at`.
+  buf: Bytes = "".to_bytes()
+  at: Int = 0
+
+  // The longest silence, and when all of it must be here (0: whenever).
+  quiet: Int = 0
+  deadline: Int = 0
+
+  piece: Bytes = "".to_bytes()
+  finished: Bool = false
+  trouble: Error? = none
+
+  // Between two chunks: the line that ends the last one is still to come.
+  after_chunk: Bool = false
+
+  // The last line read.
+  line: String = ""
+
+  var fn next(self) {
+    if self.mode == CHUNKED and self.left == 0 {
+      self.chunk()
+    } else if self.left == 0 {
+      self.finished = true
+    }
+    if self.finished or self.stuck() {
+      return
+    }
+
+    if self.at >= self.buf.len() {
+      self.more()
+      if self.stuck() {
+        return
+      }
+    }
+    let end = smallest(self.buf.len(), self.at + self.left)
+    self.left -= end - self.at
+    self.piece = if self.at == 0 and end == self.buf.len() { self.buf } else { self.buf.slice(self.at, end) }
+    self.at = end
+  }
+
+  fn stuck(self) -> Bool {
+    match self.trouble {
+      some(_e) -> true
+      none -> false
+    }
+  }
+
+  // A chunk's size; at the last one (0), also the lines after it.
+  private var fn chunk(self) {
+    if self.after_chunk {
+      self.next_line()
+      if self.line != "" {
+        self.trouble = invalid("a chunk of the answer isn't as long as it says")
+      }
+      self.after_chunk = false
+    }
+    if self.stuck() {
+      return
+    }
+
+    self.next_line()
+    if self.stuck() {
+      return
+    }
+    let size = hex_number(self.line.slice(0, self.line.find(";") ?? self.line.len()).trim())
+    if size < 0 {
+      self.trouble = invalid("a chunk's size isn't a number: {clean(self.line)}")
+      return
+    }
+    self.left = size
+    self.after_chunk = true
+    if size > 0 {
+      return
+    }
+
+    var lines = 0
+    self.next_line()
+    while self.line != "" and not self.stuck() {
+      lines += 1
+      if lines > 100 {
+        self.trouble = invalid("the answer never ends")
+      }
+      self.next_line()
+    }
+    self.finished = not self.stuck()
+  }
+
+  // Reads a line into `line`, without its ending.
+  private var fn next_line(self) {
+    var from = self.at
+    while not self.stuck() {
+      for i in from..self.buf.len() - 1 {
+        if self.buf.byte(i) == 13 and self.buf.byte(i + 1) == 10 {
+          self.line = raw_text(self.buf.slice(self.at, i))
+          self.at = i + 2
+          return
+        }
+      }
+      if self.buf.len() - self.at > MAX_LINE {
+        self.trouble = invalid("a line of the answer is longer than {MAX_LINE} bytes")
+        return
+      }
+      self.more()
+      from = self.at
+    }
+  }
+
+  // Waits for more bytes, after the ones not given yet.
+  private var fn more(self) {
+    var wait = self.quiet
+    if self.deadline > 0 {
+      wait = biggest(0, smallest(wait, self.deadline - time.now_ms()))
+    }
+    match self.wire.read(wait) {
+      ok(got) -> match got {
+        some(b) -> {
+          self.buf = if self.at >= self.buf.len() { b } else { self.buf.slice(self.at, self.buf.len()) + b }
+          self.at = 0
+        }
+        none -> self.trouble = unavailable("the connection closed in the middle of the answer")
+      }
+      err(_e) -> self.trouble = unavailable("the answer stopped coming")
+    }
+  }
+
+  // Done with it: the connection serves again if it can.
+  fn leave(self, reusable: Bool) {
+    if self.finished and reusable and self.at >= self.buf.len() {
+      self.wire.keep()
+    } else {
+      self.wire.close()
+    }
+  }
+}
+
+// A whole body, of `most` bytes at most.
+private fn collect(from: Body, most: Int, reusable: Bool) -> Bytes! {
+  var body = from
+  var parts: List[Bytes] = []
+  var got = 0
+  if body.left > most {
+    body.trouble = invalid("the answer is larger than {most} bytes")
+  }
+  while true {
+    if not body.stuck() {
+      body.next()
+    }
+    match body.trouble {
+      some(e) -> {
+        body.leave(false)
+        return e
+      }
+      none -> {}
+    }
+    if body.finished {
+      break
+    }
+    got += body.piece.len()
+    parts.push(body.piece)
+    if got > most {
+      body.trouble = invalid("the answer is larger than {most} bytes")
+    }
+  }
+  body.leave(reusable)
+  join(parts)
+}
+
+// ================================================================ small pieces
+
+private fn smallest(a: Int, b: Int) -> Int {
+  if a < b { a } else { b }
+}
+
+private fn biggest(a: Int, b: Int) -> Int {
+  if a > b { a } else { b }
+}
+
+private fn one_of(text: String, list: List[String]) -> Bool {
+  for x in list {
+    if x == text {
+      return true
+    }
+  }
+  false
+}
+
+private fn unavailable(text: String) -> Error {
+  let r: ! = Unavailable(text)
+  made(r)
+}
+
+private fn nothing() -> Bytes {
+  "".to_bytes()
+}
+
+private fn wall_ms() -> Int {
+  time.now().unix_ms()
+}
+
+// These bytes as a String, whether or not they're UTF-8 (without copying).
+private fn raw_text(b: Bytes) -> String {
+  http.bytes(b, "").body
+}
+
+// One Bytes of many, each copied once (`+` in a loop copies them all again
+// each time).
+private fn join(parts: List[Bytes]) -> Bytes {
+  if parts.len() == 0 {
+    return nothing()
+  }
+  if parts.len() == 1 {
+    return parts[0]
+  }
+  var texts: List[String] = []
+  for p in parts {
+    texts.push(raw_text(p))
+  }
+  texts.join("").to_bytes()
+}
+
+// `count` bytes from the byte number `from` (0 is the first), for
+// GetOptions.range and Upload.copy_part.
+fn bytes_from(from: Int, count: Int) -> String {
+  "bytes={from}-{from + count - 1}"
+}
+
+// The last `count` bytes.
+fn last_bytes(count: Int) -> String {
+  "bytes=-{count}"
+}
+
+// A time as HTTP writes it, for GetOptions.if_modified_since.
+fn http_date(t: time.Time) -> String {
+  t.utc().format("ddd, DD MMM YYYY HH:mm:ss [GMT]")
+}
+
+// "2026-12-23T15:04:05.000Z" in milliseconds since 1970; 0 if it isn't one.
+private fn iso_ms(text: String) -> Int {
+  let t = time.parse(text) catch _ { return 0 }
+  t.unix_ms()
+}
+
+private fn quoted(etag: String) -> String {
+  if etag == "*" or etag.contains("\"") { etag } else { "\"{etag}\"" }
+}
+
+private fn unquoted(etag: String) -> String {
+  etag.replace("\"", "")
+}
+
+private fn has_control(text: String) -> Bool {
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b < 32 and b != 9 or b == 127 {
+      return true
+    }
+  }
+  false
+}
+
+// Text from outside, fit for one line of a message.
+private fn clean(text: String) -> String {
+  if not has_control(text) {
+    return text
+  }
+  var out: List[Int] = []
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    out.push(if b < 32 or b == 127 { 32 } else { b })
+  }
+  raw_text(Bytes.from_list(out) ?? nothing())
+}
+
+// A header's name: letters, digits, - and _ (and . which S3 allows).
+private fn is_token(name: String) -> Bool {
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if not (b >= 48 and b <= 57 or b >= 65 and b <= 90 or b >= 97 and b <= 122 or b == 45 or b == 95 or b == 46) {
+      return false
+    }
+  }
+  name != ""
+}
+
+// ---------------------------------------------------------------- names
+
+/*
+  A bucket's name: what S3 has ever allowed (3 to 63 characters today, up
+  to 255 in old ones). Anything else could change the address.
+*/
+private fn check_bucket(name: String) -> String! {
+  if not is_token(name) or name.len() > 255 or name == "." or name == ".." {
+    return Invalid("s3: \"{clean(name)}\" can't be a bucket's name", {"bucket": clean(name)})
+  }
+  name
+}
+
+private fn is_dns_name(name: String) -> Bool {
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if b >= 65 and b <= 90 or b == 95 {
+      return false
+    }
+  }
+  name.len() >= 3 and name.len() <= 63 and not name.contains("..")
+}
+
+private fn check_key(key: String) -> String! {
+  if key == "" or key.len() > MAX_KEY {
+    return Invalid("s3: a key is from 1 to {MAX_KEY} bytes, not {key.len()}", {"key": clean(key)})
+  }
+  if key.contains(".") {
+    for part in key.split("/") {
+      if part == "." or part == ".." {
+        return Invalid("s3: a key can't have \"{part}\" between slashes: servers take it for a folder ({clean(key)})", {"key": clean(key)})
+      }
+    }
+  }
+  key
+}
+
+// A key in an address: each part between slashes encoded, the slashes kept.
+private fn encode_key(key: String) -> String {
+  var out: List[String] = []
+  for part in key.split("/") {
+    out.push(aws.uri_encode(part))
+  }
+  out.join("/")
+}
+
+// ---------------------------------------------------------------- answers
+
+private fn stored(headers: Map[String, String]) -> Stored {
+  Stored(unquoted(headers["etag"] ?? ""), headers["x-amz-version-id"] ?? "", headers["x-amz-checksum-sha256"] ?? "")
+}
+
+private fn info_of(key: String, h: Map[String, String]) -> Info {
+  // A range's Content-Range has the whole size: "bytes 0-99/5000".
+  let range = h["content-range"] ?? ""
+  let whole = range.slice((range.find("/") ?? -1) + 1, range.len()).to_int()
+  var metadata: Map[String, String] = {}
+  for name in h.keys() {
+    if name.starts_with("x-amz-meta-") {
+      metadata[name.slice(11, name.len())] = decode_words(h[name] ?? "")
+    }
+  }
+  Info(
+    key: key,
+    size: whole ?? ((h["content-length"] ?? "").to_int() ?? 0),
+    etag: unquoted(h["etag"] ?? ""),
+    content_type: h["content-type"] ?? "",
+    content_encoding: h["content-encoding"] ?? "",
+    content_language: h["content-language"] ?? "",
+    content_disposition: h["content-disposition"] ?? "",
+    cache_control: h["cache-control"] ?? "",
+    modified_ms: aws.server_time(h["last-modified"] ?? ""),
+    metadata: metadata,
+    version_id: h["x-amz-version-id"] ?? "",
+    storage_class: h["x-amz-storage-class"] ?? "",
+    checksum_sha256: h["x-amz-checksum-sha256"] ?? "",
+    headers: h,
+  )
+}
+
+// Where an answer's bytes start in the object: "bytes 100-199/5000" is 100.
+private fn range_start(h: Map[String, String]) -> Int {
+  let range = h["content-range"] ?? ""
+  if not range.starts_with("bytes ") {
+    return 0
+  }
+  range.slice(6, range.find("-") ?? 6).to_int() ?? 0
+}
+
+// ---------------------------------------------------------------- XML
+
+private fn read_xml(data: Bytes) -> xml.Element! {
+  // S3 may send spaces first, to keep the connection busy while it works.
+  var from = 0
+  while from < data.len() and (data.byte(from) == 32 or data.byte(from) == 10 or data.byte(from) == 13) {
+    from += 1
+  }
+  xml.parse_bytes(if from == 0 { data } else { data.slice(from, data.len()) }, xml.Options(max_depth: 32))?.root
+}
+
+// Whether an answer of 200 says a failure all the same.
+private fn says_error(data: Bytes) -> Bool {
+  match data.find("<Error".to_bytes()) {
+    none -> false
+    some(_i) -> match read_xml(data) {
+      ok(root) -> root.name.local == "Error"
+      err(_e) -> false
+    }
+  }
+}
+
+private fn read_page(data: Bytes) -> Page! {
+  let root = read_xml(data) catch e {
+    return Failed("the answer isn't XML: {e.message}")
+  }
+  if root.name.local != "ListBucketResult" {
+    return Failed("the answer is <{root.name.local}>, not <ListBucketResult>")
+  }
+  let coded = (root.value("EncodingType") ?? "") == "url"
+  var page = Page([], [], "")
+  for e in root.elements() {
+    match e.name.local {
+      "Contents" -> {
+        let size = (e.value("Size") ?? "").to_int() ?? -1
+        if size < 0 {
+          return Failed("the answer has an object without a size")
+        }
+        page.objects.push(Entry(decoded(e.value("Key") ?? "", coded), size, unquoted(e.value("ETag") ?? ""), iso_ms(e.value("LastModified") ?? ""), e.value("StorageClass") ?? ""))
+      }
+      "CommonPrefixes" -> page.folders.push(decoded(e.value("Prefix") ?? "", coded))
+      "NextContinuationToken" -> page.next = e.text()
+      _ -> {}
+    }
+  }
+  let more = (root.value("IsTruncated") ?? "") == "true"
+  if more and page.next == "" {
+    return Failed("the answer says there's more, but not how to get it")
+  }
+  if not more {
+    page.next = ""
+  }
+  page
+}
+
+private fn delete_list(keys: List[String], from: Int) -> String! {
+  var w = xml.writer()
+  w.start("Delete", [xml.attr("xmlns", NAMESPACE)])
+  // Only what fails is answered.
+  w.element("Quiet", "true")
+  for i in from..smallest(keys.len(), from + DELETE_AT_ONCE) {
+    w.start("Object", [])
+    w.element("Key", check_key(keys[i])?)
+    w.end()
+  }
+  w.end()
+  w.done()?
+}
+
+// ---------------------------------------------------------------- encodings
+
+// A key in a list: encoded like a URL, spaces as +, when the server says so.
+private fn decoded(text: String, coded: Bool) -> String {
+  if coded { unescape(text, 37, 43) } else { text }
+}
+
+// `mark` and two hex digits back to a byte, and `space` to a space.
+private fn unescape(text: String, mark: Int, space: Int) -> String {
+  var out: List[Int] = []
+  var changed = false
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b == mark and i + 2 < text.len() {
+      let n = hex_number(text.slice(i + 1, i + 3))
+      if n >= 0 {
+        out.push(n)
+        changed = true
+        i += 3
+        continue
+      }
+    }
+    changed = changed or b == space
+    out.push(if b == space { 32 } else { b })
+    i += 1
+  }
+  if not changed {
+    return text
+  }
+  (Bytes.from_list(out) ?? nothing()).to_string() ?? text
+}
+
+// -1 if it isn't a number in hexadecimal.
+private fn hex_number(text: String) -> Int {
+  if text == "" or text.len() > 15 {
+    return -1
+  }
+  var n = 0
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    let digit = if b >= 48 and b <= 57 { b - 48 } else if b >= 65 and b <= 70 { b - 55 } else if b >= 97 and b <= 102 { b - 87 } else { -1 }
+    if digit < 0 {
+      return -1
+    }
+    n = n * 16 + digit
+  }
+  n
+}
+
+/*
+  Metadata travels in headers, which hold plain English letters: "Montréal"
+  goes as an encoded word (RFC 2047), "=?UTF-8?B?TW9udHLDqWFs?=", as S3
+  itself gives such metadata back.
+*/
+private fn encode_word(text: String) -> String {
+  for i in 0..text.len() {
+    if text.byte(i) > 127 {
+      return "=?UTF-8?B?{base64.encode(text.to_bytes())}?="
+    }
+  }
+  text
+}
+
+private fn decode_words(text: String) -> String {
+  if not text.contains("=?") {
+    return text
+  }
+  var out: List[Bytes] = []
+  var last_coded = false
+  var first = true
+  for word in text.split(" ") {
+    let plain = decode_word(word)
+    // The space between two encoded words isn't part of the text.
+    let coded = match plain {
+      some(_b) -> true
+      none -> false
+    }
+    if not first and not (coded and last_coded) {
+      out.push(" ".to_bytes())
+    }
+    out.push(plain ?? word.to_bytes())
+    last_coded = coded
+    first = false
+  }
+  join(out).to_string() ?? text
+}
+
+private fn decode_word(word: String) -> Bytes? {
+  let p = word.split("?")
+  if p.len() != 5 or p[0] != "=" or p[4] != "=" or p[1].upper() != "UTF-8" {
+    return none
+  }
+  match p[2].upper() {
+    "B" -> base64.decode(p[3])
+    "Q" -> unescape(p[3], 61, 95).to_bytes()
+    _ -> none
+  }
+}
