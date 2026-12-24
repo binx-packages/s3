@@ -20,6 +20,10 @@ sleep 2
 for work in put get get16 list "download data/down" "upload $file"; do
   echo "== $work"
   for client in goclient binx binx-tuned; do
+    # Tuned, uploads also leave the body's SHA-256 out (sign_bodies: false).
+    case "$client $work" in
+      "binx-tuned upload "*) work="upload-unsigned $file" ;;
+    esac
     printf '%-11s ' "$client"
     # shellcheck disable=SC2086
     /usr/bin/time -l "data/$client" $work 2>data/time | tr '\n' ' '

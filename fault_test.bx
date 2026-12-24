@@ -1,0 +1,52 @@
+/*
+  A network that misbehaves: under `binx test --seeds 200 --faults all`
+  connections are late, split, refused and broken. A download then gives
+  the right bytes or a failure, never wrong bytes, and always ends.
+*/
+
+import aws
+import http
+import net
+import s3
+import time
+
+fn sample() -> Bytes {
+  var line = "Montreal Laval Quebec Gatineau 0123456789\n"
+  while line.len() < 200_000 {
+    line = "{line}{line.len()}{line}"
+  }
+  line.to_bytes()
+}
+
+// One object, whole or from a place on, and uploads checked.
+fn store(r: http.Request, data: Bytes) -> http.Response {
+  if r.method == "PUT" {
+    return http.text("").status(if r.body_bytes() == data { 200 } else { 400 }).with_header("ETag", "\"e\"")
+  }
+  let range = r.header("range") ?? ""
+  if range == "" {
+    return http.bytes(data, "text/plain").with_header("ETag", "\"e\"")
+  }
+  let from = range.slice(6, range.find("-") ?? 6).to_int() ?? 0
+  http.bytes(data.slice(from, data.len()), "text/plain").status(206).with_header("ETag", "\"e\"").with_header("Content-Range", "bytes {from}-{data.len() - 1}/{data.len()}")
+}
+
+fn test_right_bytes_or_a_failure() {
+  let data = sample()
+  let l = net.listen(23960) ?? panic("port 23960 is taken")
+  spawn http.serve_on(l, 0, fn(r) => store(r, data), http.Immediate, http.start_plain)
+  time.sleep(20)
+  let session = aws.session_with("ca-central-1", aws.credentials("AKIA", "none", "")).with_timeout(3_000)
+  let b = (s3.client_with(session, s3.Settings(endpoint: "http://127.0.0.1:23960")) ?? panic("settings")).bucket("factures")
+
+  for _ in 0..4 {
+    match b.get("a") {
+      ok(o) -> assert(o.body == data)
+      err(e) -> assert(e.message.starts_with("s3: GetObject factures/a: "))
+    }
+    match b.put("a", data) {
+      ok(s) -> assert_eq(s.etag, "e")
+      err(e) -> assert(e.message.starts_with("s3: PutObject factures/a: "))
+    }
+  }
+}
