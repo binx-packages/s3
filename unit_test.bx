@@ -219,6 +219,12 @@ fn test_a_usual_list_is_read_the_quick_way() -> ! {
   assert_eq(o.modified_ms, 1_798_038_245_250)
   assert_eq(o.storage_class, "STANDARD")
   assert(quick("<ListBucketResult></ListBucketResult>"))
+
+  // Servers write an ETag's quotes in three ways, or leave them out.
+  for q in ["&quot;", "&#34;", "\"", ""] {
+    let one = s3.plain_page("{LIST}<Contents><ETag>{q}e1{q}</ETag><Size>1</Size></Contents></ListBucketResult>".to_bytes()) ?? panic("not read the quick way: {q}")
+    assert_eq(one.objects[0].etag, "e1")
+  }
 }
 
 // Anything else is for the XML reader.
