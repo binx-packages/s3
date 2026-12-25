@@ -3,13 +3,13 @@
   "packages": {
     "github.com/binx-packages/aws": {
       "version": "main",
-      "commit": "fecd2ac54da64388eade5aff8f21cc20a4aab2b9",
-      "sha256": "7d1a42e0d01c364552a00cdc5b462f88d6fdeb40f0cf0efb383d630495b8f064"
+      "commit": "fec2cf28710edcb372d666d6611a6a44e0ea28cd",
+      "sha256": "97591b17378ee233196a9e1a131ec18793ee2d1d6cb6df6f7dc444e6eb3fa160"
     },
     "github.com/binx-packages/xml": {
       "version": "main",
-      "commit": "5ed887ac5ba78e6b97c305bdd33bd4765ab3c5b5",
-      "sha256": "ddd7cde653c41e71f9f3d40fd7da4b51169e7987de8ceca729e16900158a995f"
+      "commit": "0ec2f9fcaf0967ac114f75903f1873f5d1b7f1a4",
+      "sha256": "b508bf40db94d094ca8a75be5f1f44e9c3bff2b4e00f552b88c17df16630259e"
     }
   }
 }
